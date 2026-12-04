@@ -59,9 +59,9 @@ const VIEW_YAWS: [f64; 6] = [0.0, 60.0, 120.0, 180.0, 240.0, 300.0];
 const VIEW_PITCH: f64 = 5.0;
 
 /// Lens circles of the side-by-side LRV (same as the view shader's LRV constants).
-const LRV_FRONT: [f64; 4] = [0.7499, 0.4992, 0.2643, 0.5287];
-const LRV_BACK: [f64; 4] = [0.2496, 0.4995, 0.2645, 0.5291];
-const EDGE_DEG: f64 = 103.5;
+pub(crate) const LRV_FRONT: [f64; 4] = [0.7499, 0.4992, 0.2643, 0.5287];
+pub(crate) const LRV_BACK: [f64; 4] = [0.2496, 0.4995, 0.2645, 0.5291];
+pub(crate) const EDGE_DEG: f64 = 103.5;
 
 /// Where the models and ONNX Runtime live: tools/ in the project, found by walking up from the exe
 /// (or REFRAMER_TOOLS).
@@ -159,9 +159,9 @@ fn verify_models(dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
-static ORT_READY: std::sync::OnceLock<Result<(), String>> = std::sync::OnceLock::new();
+pub(crate) static ORT_READY: std::sync::OnceLock<Result<(), String>> = std::sync::OnceLock::new();
 
-fn init_ort(tools: &Path) -> Result<(), String> {
+pub(crate) fn init_ort(tools: &Path) -> Result<(), String> {
     ORT_READY
         .get_or_init(|| {
             let dll = tools.join("onnxruntime").join("onnxruntime.dll");
@@ -174,7 +174,7 @@ fn init_ort(tools: &Path) -> Result<(), String> {
         .clone()
 }
 
-fn session(path: &Path, gpu: bool) -> Result<Session, String> {
+pub(crate) fn session(path: &Path, gpu: bool) -> Result<Session, String> {
     let mut b = Session::builder().map_err(|e| e.to_string())?;
     if gpu {
         // DirectML wants sequential execution and no memory pattern

@@ -22,9 +22,14 @@ Order agreed with Chance on 2026-12-04. Each step is checked on real footage bef
    ranges; results cached in analysis/. 38 s for 30 min; on the test recording 7 of 8 events were
    real (both bridges, the pond, the overpass, leaving the house; a railing fence read as
    "boardwalk"). Shown in the side panel and as coloured markers on the timeline.
-4. **People, faces and animals as events**: the same pass detects and tracks people and animals.
-   Faces of the regulars (Chance, his dad) are enrolled once and ignored, since they're in every
-   frame; everyone and everything else becomes an event you can mark in one click.
+4. **People, faces and animals as events** (done, first version): RF-DETR Small (chosen over D-FINE
+   S/M on footage: same recall, far fewer false alarms) on six LRV views at 1 fps, detections
+   linked on the sphere into tracks (one subject = one event). People close enough get a head view
+   (searching upward for people standing over the low camera) for YuNet + SFace; faces matching
+   people/<name>/ photos make the event a hidden "regular". A dog that keeps riding in one spot is
+   the pet riding along (hidden); out of the stroller it's an event. 3.5 min for 30 min.
+   Next: enrol Chance's and his dad's photos and check recognition; one-click "mark this event";
+   aim the view at the subject when an event is clicked.
 5. **Sound**: audio playback in sync with the picture.
 6. **Export**: marks, events and angles to 4K clips for Resolve (port of `rf export`: SDK stitch of
    marked ranges, AI angles, GPU render, NVENC).

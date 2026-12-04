@@ -48,3 +48,7 @@ aqtinstall.log
 /reframer-rs/target/
 /tools/.ml-venv/
 /tools/onnxruntime/
+/tools/.export-venv/
+
+# Photos of the regulars for face recognition (personal, never committed)
+/people/

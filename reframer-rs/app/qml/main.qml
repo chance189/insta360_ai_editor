@@ -39,6 +39,35 @@ ApplicationWindow {
                          textureSize: Qt.size(backend.frame_w, backend.frame_h) }
     Component.onCompleted: backend.set_sinks(lens0.videoSink, lens1.videoSink)
 
+    // a list of found moments: colour bar, label, time range; click to jump there
+    component EventList: ListView {
+        id: list
+        Layout.minimumHeight: 120
+        clip: true
+        spacing: 2
+        ScrollBar.vertical: ScrollBar {}
+        delegate: Rectangle {
+            required property var modelData
+            width: list.width
+            height: 40
+            radius: 4
+            color: rowMouse.containsMouse ? "#262a31" : "transparent"
+            Rectangle { x: 6; width: 4; height: parent.height - 12; anchors.verticalCenter: parent.verticalCenter; radius: 2; color: modelData.color }
+            Column {
+                anchors.left: parent.left; anchors.leftMargin: 18; anchors.verticalCenter: parent.verticalCenter
+                Label { text: modelData.label; font.pixelSize: 13; color: "#e4e7ec" }
+                Label { text: modelData.range; font.pixelSize: 11; color: win.dim; font.family: "Consolas" }
+            }
+            MouseArea {
+                id: rowMouse
+                anchors.fill: parent
+                hoverEnabled: true
+                cursorShape: Qt.PointingHandCursor
+                onClicked: backend.seek(modelData.start)
+            }
+        }
+    }
+
     FileDialog {
         id: openDialog
         title: "Open an Insta360 recording"
@@ -97,55 +126,55 @@ ApplicationWindow {
                     Layout.fillWidth: true
                     color: backend.stab_available ? "#7fd99a" : win.dim
                 }
-                Item { Layout.preferredHeight: 16 }
-                Label { text: "HIGHLIGHTS"; color: win.dim; font.pixelSize: 11; font.weight: Font.DemiBold; font.letterSpacing: 1 }
-                Button {
-                    text: backend.hl_busy ? "Finding highlights..." : (backend.hl_items.length ? "Scan again" : "Find highlights")
-                    enabled: backend.hl_can_scan && !backend.hl_busy
-                    highlighted: !backend.hl_items.length
-                    implicitWidth: 200; implicitHeight: win.btnH
-                    onClicked: backend.find_highlights()
-                }
-                ProgressBar {
-                    visible: backend.hl_busy
-                    value: backend.hl_progress
+                Item { Layout.preferredHeight: 10 }
+                TabBar {
+                    id: findTabs
                     Layout.fillWidth: true
+                    currentIndex: backend.start_tab
+                    Material.background: win.panel
+                    TabButton { text: "Highlights"; implicitHeight: 40 }
+                    TabButton { text: "People and animals"; implicitHeight: 40 }
                 }
-                Label {
-                    text: backend.hl_status
-                    color: win.dim
-                    font.pixelSize: 12
-                    wrapMode: Text.Wrap
-                    Layout.fillWidth: true
-                }
-                ListView {
-                    id: hlList
+                StackLayout {
+                    currentIndex: findTabs.currentIndex
                     Layout.fillWidth: true
                     Layout.fillHeight: true
-                    Layout.minimumHeight: 120
-                    clip: true
-                    spacing: 2
-                    model: backend.hl_items
-                    ScrollBar.vertical: ScrollBar {}
-                    delegate: Rectangle {
-                        required property var modelData
-                        width: hlList.width
-                        height: 40
-                        radius: 4
-                        color: hlMouse.containsMouse ? "#262a31" : "transparent"
-                        Rectangle { x: 6; width: 4; height: parent.height - 12; anchors.verticalCenter: parent.verticalCenter; radius: 2; color: modelData.color }
-                        Column {
-                            anchors.left: parent.left; anchors.leftMargin: 18; anchors.verticalCenter: parent.verticalCenter
-                            Label { text: modelData.label; font.pixelSize: 13; color: "#e4e7ec" }
-                            Label { text: modelData.range; font.pixelSize: 11; color: win.dim; font.family: "Consolas" }
+
+                    // ---- highlights
+                    ColumnLayout {
+                        spacing: 8
+                        Button {
+                            text: backend.hl_busy ? "Finding highlights..." : (backend.hl_items.length ? "Scan again" : "Find highlights")
+                            enabled: backend.hl_can_scan && !backend.hl_busy
+                            highlighted: !backend.hl_items.length
+                            implicitWidth: 220; implicitHeight: win.btnH
+                            onClicked: backend.find_highlights()
                         }
-                        MouseArea {
-                            id: hlMouse
-                            anchors.fill: parent
-                            hoverEnabled: true
-                            cursorShape: Qt.PointingHandCursor
-                            onClicked: backend.seek(modelData.start)
+                        ProgressBar { visible: backend.hl_busy; value: backend.hl_progress; Layout.fillWidth: true }
+                        Label { text: backend.hl_status; color: win.dim; font.pixelSize: 12; wrapMode: Text.Wrap; Layout.fillWidth: true }
+                        EventList { model: backend.hl_items; Layout.fillWidth: true; Layout.fillHeight: true }
+                    }
+
+                    // ---- people and animals
+                    ColumnLayout {
+                        spacing: 8
+                        Button {
+                            text: backend.ev_busy ? "Looking..." : (backend.ev_scanned ? "Scan again" : "Find people & animals")
+                            enabled: backend.ev_can_scan && !backend.ev_busy
+                            highlighted: !backend.ev_scanned
+                            implicitWidth: 220; implicitHeight: win.btnH
+                            onClicked: backend.find_people()
                         }
+                        ProgressBar { visible: backend.ev_busy; value: backend.ev_progress; Layout.fillWidth: true }
+                        Label { text: backend.ev_status; color: win.dim; font.pixelSize: 12; wrapMode: Text.Wrap; Layout.fillWidth: true }
+                        CheckBox {
+                            text: "Show regulars (" + backend.ev_known_count + ")"
+                            visible: backend.ev_known_count > 0
+                            checked: backend.ev_show_known
+                            onToggled: backend.toggle_show_known()
+                            implicitHeight: 36
+                        }
+                        EventList { model: backend.ev_items; Layout.fillWidth: true; Layout.fillHeight: true }
                     }
                 }
                 Label {
@@ -250,6 +279,20 @@ ApplicationWindow {
                         from: 0
                         to: Math.max(1, backend.duration)
                         onMoved: backend.seek(value)
+                        // people and animal markers, just under the highlight markers
+                        Repeater {
+                            model: backend.ev_items
+                            Rectangle {
+                                required property var modelData
+                                x: scrub.leftPadding + modelData.start / scrub.to * scrub.availableWidth
+                                width: Math.max(3, (modelData.end - modelData.start) / scrub.to * scrub.availableWidth)
+                                y: scrub.topPadding + scrub.availableHeight / 2 + 7
+                                height: 4
+                                radius: 2
+                                color: modelData.color
+                                opacity: 0.85
+                            }
+                        }
                         // highlight markers along the track
                         Repeater {
                             model: backend.hl_items

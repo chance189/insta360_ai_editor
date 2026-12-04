@@ -18,6 +18,14 @@ Resolve. Chance reviews and adjusts in the browser editor.
   `.lrv` files and proxies. The only full passes over a `.insv` are `rf stitch` runs, and only for
   recordings that have marks. Tell Chance how long they will take first.
 - Stay inside the project folder.
+- ML models and runtimes: only from the publisher's official repository (Hugging Face org or
+  GitHub releases of the authors), pinned to an exact commit, with SHA-256 recorded in
+  `tools/models/<name>/SHA256SUMS` and in the README. Only ONNX or safetensors; never load pickle
+  `.pt`/`.pth`. Conversions go through `reframer-rs/tools/export_detector.py` (isolated venv, CPU
+  PyTorch), which must verify the ONNX output against the original. Check licences before adding a
+  model (no AGPL, non-commercial or research-only weights). Document every model in the README.
+- The Rust app (`reframer-rs/`, `ReframerRust.bat`) is where new work happens; its plan is
+  `reframer-rs/ROADMAP.md`. The Python pipeline below still does the export.
 
 Below, `rf` means `python tools/reframer/reframer.py` (use `py -3` if `python` isn't found).
 
