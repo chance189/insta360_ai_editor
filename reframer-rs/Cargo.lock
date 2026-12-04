@@ -291,6 +291,8 @@ dependencies = [
 name = "reframer"
 version = "0.1.0"
 dependencies = [
+ "cpp",
+ "cpp_build",
  "ffmpeg-next",
  "qmetaobject",
  "qttypes",
