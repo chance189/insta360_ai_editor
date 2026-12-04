@@ -38,10 +38,13 @@ Below, `rf` means `python tools/reframer/reframer.py` (use `py -3` if `python` i
 | `rf probe FILE` | resolution, fps, duration, codec, audio |
 | `rf scan FILE` | whole-file pass over loudness and visual change per second (`scan.png`, `scan.csv`, `events.json`, ranked moments). Use on LRVs and proxies. |
 | `rf sheet FILE --every 30 [--start S --end S]` | contact sheets. Stitched files get a yaw/pitch grid; LRV/INSV tiles are raw camera views. Fast mode snaps to keyframes; `--every` of 1 s or less, or `--exact`, decodes every frame. |
-| `rf stitch VID.insv [--preview]` | Insta360 SDK stitch (FlowState on). `--preview` is a fast 2880x1440 file for marking and autodirect; without it you get full resolution in H.265. Output goes to `360/` in the day folder. |
+| `rf stitch VID.insv [--preview]` | Insta360 SDK stitch (FlowState and stitch fusion on). `--preview` is a fast 2880x1440 file for marking and autodirect; without it you get native resolution (read from the .insv) in H.265. You can pass the LRV instead and it finds the VID. Output goes to `360/` in the day folder; it won't overwrite an existing stitch without `--force`. |
+| `rf stitch PROJECT [--mark M01 ...] [--denoise]` | **the usual way.** Stitches only the marked moments (plus 1 s each side) at native resolution into `360/<VID>_<MARK>.mp4`, one clip per mark, with camera audio. Costs about 8 s plus 17 s per second of footage at 8K, wherever the mark sits in the recording. Records the clip and its time offset on the mark, so autodirect uses it automatically. |
 | `rf stitch --sdk-help` | the SDK tool's own flag list |
+| `rf build-sdk` | compiles the SDK's `example/main.cc` into `tools/reframer/sdk_build/MediaSDKTest.exe` (needs Visual Studio C++ tools). `rf stitch` only runs this build, never the prebuilt exe in the SDK package. Re-run after updating the SDK. |
 | `rf track FILE --start S --end S` | faces, people and dogs over a range, with tracks |
-| `rf autodirect PROJECT [--mark M01 ...] [--style clean\|insta] [--redo]` | turns marks into shots: finds the subject, follows it, fits smooth spline keys |
+| `rf autodirect PROJECT [--mark M01 ...] [--style angles\|clean\|insta] [--redo]` | turns marks into shots. Default `angles`: per mark, separate full-length clips: `zulu`, `faces` (or `people`), `yours` (if pinned), `scenery`, `wide`, `planet`. No moves or transitions. `insta` bakes in planet intro, whips and push-ins: only when Chance asks for it. |
+| `rf export PROJECT` | the whole job after marking: stitch marked moments (8K), make the angles for marks without shots, render new or changed shots. What the app's Export button runs. |
 | `rf move PROJECT --shot NAME MOVE [...]` | adds a move to a shot (see Moves) |
 | `rf relink PROJECT` | points shots at full-res stitches once they exist (replaces `*_preview`) |
 | `rf look FILE --t 41.5 --yaw -120 --pitch -12 --fov 70 [--distance 1]` | one frame, framed exactly as the renderer frames it |
@@ -49,7 +52,7 @@ Below, `rf` means `python tools/reframer/reframer.py` (use `py -3` if `python` i
 | `rf check PROJECT` | validates the project |
 | `rf review PROJECT [--shot NAME]` | 6-frame filmstrip per shot in `renders/review/` |
 | `rf proxy PROJECT` | low-res copies for the editor and fast scouting |
-| `rf edit PROJECT` | the editor at http://127.0.0.1:8360/ (blocks; run it in the background) |
+| `rf edit PROJECT [--t S --yaw Y]` | the desktop app (Qt): plays the LRV in real time as a 360 view (unstabilized preview, lens model in `lens.py`), M marks, P pins, Export. Blocks; run it in the background. `--selftest OUT.png` opens, waits for video, saves a screenshot and quits. `--web` is the older browser editor (shots/keyframes); Chance prefers the desktop app and no browser/JavaScript. |
 | `rf render PROJECT [--shot NAME] [--draft]` | final ProRes 422 HQ `.mov` per shot; `--draft` is small H.264 |
 
 ## A day's footage, start to finish
@@ -58,26 +61,31 @@ Day folders are named `YYYY_MM_DD_<TITLE>` and hold `VID_*.insv` (full quality, 
 `LRV_*.lrv` (the camera's low-res copy of the same recording, same timeline).
 
 1. **Set up.** `rf init DAYFOLDER`.
-2. **Marks.** Start `rf edit DAYFOLDER/edit.json` in the background and give Chance the URL. He
-   picks an LRV in the file menu, presses M at the start and end of each moment worth keeping,
-   and writes a note and focus (face, dog, person, point). If he asks you to propose marks
+2. **Marks.** Start `rf edit DAYFOLDER/edit.json` in the background; the app window opens. He
+   picks an LRV at the top, watches it in real time, presses M at the start and end of each moment
+   worth keeping, writes a note, and can pin what to follow (P). Then Export does steps 3-8 in one
+   go (`rf export`); you still check the angles (step 5) when asked. If he asks you to propose marks
    instead: `rf scan` and `rf sheet --every 30` each LRV, then add marks to `edit.json` yourself
    (format below) with a note that says why. He confirms or deletes them in the Marks tab. Marks
    are times only, so they carry over from an LRV to its stitched file.
-3. **Stitch only the recordings that have marks.** `rf stitch VID_....insv --preview` for each one
-   (find the VID with the same date, time and clip number as the LRV). Tell Chance the estimate
-   first: a preview stitch reads the whole recording.
-4. **Autodirect.** `rf autodirect DAYFOLDER/edit.json` (`--style insta` adds a planet intro, whip
-   transitions and push-ins on face shots). It writes shots with `"auto"` set and never touches
-   manual shots. Re-running skips marks that already have shots unless you pass `--redo`.
+3. **Stitch the marked moments.** `rf stitch DAYFOLDER/edit.json`. It finds each mark's VID and
+   stitches just that range at full resolution. Tell Chance the estimate it prints (about 17 s
+   per second of marked footage). Whole-recording stitches (`rf stitch VID_....insv [--preview]`)
+   are only for when he wants the entire recording.
+4. **Autodirect.** `rf autodirect DAYFOLDER/edit.json` makes the angles (about 5 per mark) so the
+   Resolve edit has plenty to cut between. Never bake transitions or moves into shots unless
+   Chance explicitly asks (`--style insta`, `rf move`): they make clips hard to reuse. It writes
+   shots with `"auto"` set and never touches manual shots. Re-running skips marks that already
+   have shots unless you pass `--redo`.
 5. **Check your work.** `rf check`, then `rf review` and read every filmstrip. Fix subjects
    drifting out of frame, bad horizons, and pans that are too fast. Use `rf look` to confirm a
    frame, `rf move` for moves, or edit keys directly. Keep curves smooth: fewer keys, `spline`
    ease.
 6. **Chance's pass.** He uses Play edit (Shift+Space) to watch the cut, then adjusts. Re-read
    `edit.json` before you change it again, because the editor writes to the same file.
-7. **Full resolution.** If shots sit on `*_preview` files: `rf stitch VID_....insv` (full res, the
-   long one; run it when Chance says so), then `rf relink`.
+7. **Full resolution.** Per-mark clips are already full resolution. Only if shots sit on
+   `*_preview` files: `rf stitch VID_....insv` (full res, the long one; run it when Chance says
+   so), then `rf relink`.
 8. **Render.** `rf render`. Outputs are `renders/NN_name.mov` in list order, which is the edit
    order for Resolve. `--draft` first if he wants a quick watch.
 9. **Report.** Shots, total runtime, where the renders are, and what could go once the cut is
@@ -162,15 +170,24 @@ Taste: one or two big moves per minute. Most shots should be clean follows and h
 
 ## Insta360 SDK bring-up (first time it's present)
 
-The SDK lives in `tools/insta360-sdk/windows/` (Linux build later in `/linux`). `rf stitch` finds
-`MediaSDKTest(.exe)` anywhere under it and runs it from its own folder so its DLLs load. Docs:
-https://insta360develop.github.io/Insta360-Developer_Docs/en/x/desktop/media/
+The SDK lives in `tools/insta360-sdk/windows/` (Linux build later in `/linux`). `rf` finds the
+MediaSDK package (the folder whose `bin/` holds `MediaSDK.dll`) anywhere under it. The prebuilt
+`MediaSDKTest.exe` that ships in it is not used (Malwarebytes flagged it heuristically). Instead,
+`rf build-sdk` compiles the SDK's own `example/main.cc`, unchanged, through `sdk_shim.cc`. The shim
+loads `MediaSDK.dll` and its dependencies from the SDK's `bin/` and never copies anything into the
+SDK folder. Docs: https://insta360develop.github.io/Insta360-Developer_Docs/en/x/desktop/media/
 
-1. `rf doctor` should print the SDK path.
+1. `rf build-sdk`, then `rf doctor` should print our exe and the SDK bin path.
 2. `rf stitch --sdk-help`. Compare its flags with `cmd_stitch` in `reframer.py` (`-inputs`,
-   `-output`, `-output_size`, `-bitrate`, `-stitch_type`, `-enable_flowstate`,
-   `-enable_directionlock`, `-enable_h265_encoder`, `-image_sequence_dir`, `-image_type`,
-   `-export_frame_index`, `-model_root_dir`). Fix any that differ, and tell Chance what changed.
+   `-output`, `-output_size`, `-bitrate`, `-stitch_type`, `-enable_flowstate` /
+   `-disable_flowstate`, `-enable_directionlock`, `-enable_stitchfusion`, `-enable_h265_encoder`,
+   `-enable_10bit`, `-image_sequence_dir`, `-image_type`, `-export_frame_index`,
+   `-model_root_dir`). Fix any that differ, and tell Chance what changed. Checked against
+   MediaSDK 3.2.0 (Windows); notes from that check:
+   - Leaving out `-output_size` gives 1920x960, so `rf stitch` always passes a size.
+   - FlowState is on by default; `-disable_flowstate` is the only way to turn it off.
+   - MediaSDKTest exits 0 even when a stitch fails. `rf stitch` reads its `error:` lines and checks
+     for the output file instead, and writes to `*.part.mp4` until the stitch succeeds.
 3. Stitch a short recording with `--preview`. Check that it's 2:1, that its duration matches the
    LRV, and that FlowState is on (`rf sheet` it).
 4. Try `--frames 10-12` on the same file. Report how the frames are named and whether they're

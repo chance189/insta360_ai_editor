@@ -11,6 +11,7 @@ import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+import lens
 import reframer
 
 HERE = Path(__file__).resolve().parent
@@ -37,9 +38,17 @@ def load_payload():
             ref = Path(src).relative_to(pdir).as_posix()
         except ValueError:
             ref = Path(src).as_posix()
+        raw = reframer.is_raw(src, info)
+        lens_model = None
+        if raw and Path(src).suffix.lower() == ".lrv":
+            try:  # lets the editor show the raw dual-fisheye file as a live 360 view
+                lens_model = lens.for_source(src, info, Path(proj["_dir"]) / "analysis", reframer.FFMPEG)
+            except Exception as e:  # noqa: BLE001
+                print(f"[edit] no lens model for {Path(src).name}: {e}", file=sys.stderr)
         sources.append({"index": i, "path": src, "ref": ref, "name": Path(src).name, "proxy": f"/media/{i}",
+                        "direct": f"/media/{i}?direct=1" if direct_ok(src, info) else None,
                         "duration": info["duration"], "fps": info["fps"], "width": info["width"], "height": info["height"],
-                        "raw": reframer.is_raw(src, info)})
+                        "raw": raw, "lens": lens_model})
     shot_sources = [srcs.index(reframer.shot_source(proj, s)) for s in (proj.get("shots") or [])]
     mark_sources = [srcs.index(reframer.mark_source(proj, m)) for m in (proj.get("marks") or [])]
     default = srcs.index(reframer.resolve_path(proj, proj["source"])) if proj.get("source") else None
@@ -48,6 +57,12 @@ def load_payload():
             "default_source": default,
             "file": Path(State.project_path).name,
             "dir": str(Path(State.project_path).parent), "mtime": os.path.getmtime(State.project_path)}
+
+
+def direct_ok(src, info):
+    """The browser can play the file as-is (H.264/HEVC up to 4K): no proxy needed. Chrome and Edge decode
+    HEVC on the GPU on Windows; the editor falls back to the proxy if it can't."""
+    return info["codec"] in ("h264", "hevc") and info["width"] <= 4096 and Path(src).suffix.lower() in (".lrv", ".mp4")
 
 
 def save_project(data):
@@ -61,17 +76,21 @@ def save_project(data):
     return os.path.getmtime(path)
 
 
-def start_render(shot, draft):
+def start_render(shot, draft, export=False):
     with State.lock:
         if State.render_proc and State.render_proc.poll() is None:
             return False, "a render is already running"
-        cmd = [sys.executable, str(HERE / "reframer.py"), "render", State.project_path]
-        if shot:
-            cmd += ["--shot", shot]
-        if draft:
-            cmd += ["--draft"]
+        if export:  # stitch the marks, make every AI angle, render them all
+            cmd = [sys.executable, str(HERE / "reframer.py"), "export", State.project_path]
+            State.render_label = "export"
+        else:
+            cmd = [sys.executable, str(HERE / "reframer.py"), "render", State.project_path]
+            if shot:
+                cmd += ["--shot", shot]
+            if draft:
+                cmd += ["--draft"]
+            State.render_label = f"{shot or 'all shots'}{' (draft)' if draft else ''}"
         State.render_log = []
-        State.render_label = f"{shot or 'all shots'}{' (draft)' if draft else ''}"
         State.render_proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, cwd=str(HERE),
                                              bufsize=0)
 
@@ -133,7 +152,7 @@ class Handler(BaseHTTPRequestHandler):
                 self._json({"running": running, "label": State.render_label,
                             "code": None if (p is None or running) else p.returncode, "log": State.render_log[-12:]})
             elif path.startswith("/media/"):
-                self._media(int(path.rsplit("/", 1)[1]))
+                self._media(int(path.rsplit("/", 1)[1]), direct="direct=1" in self.path)
             else:
                 self.send_error(404)
         except (BrokenPipeError, ConnectionResetError):
@@ -141,15 +160,18 @@ class Handler(BaseHTTPRequestHandler):
         except Exception as e:  # noqa: BLE001
             self._json({"error": str(e)}, 500)
 
-    def _media(self, idx):
+    def _media(self, idx, direct=False):
         proj = reframer.load_project(State.project_path)
         srcs = reframer.project_sources(proj)
         if idx < 0 or idx >= len(srcs):
             self.send_error(404)
             return
-        fpath = reframer.proxy_path(proj, srcs[idx])
-        if not os.path.exists(fpath):
-            reframer.make_proxy(srcs[idx], fpath)
+        if direct:
+            fpath = srcs[idx]  # the camera file itself, read-only
+        else:
+            fpath = reframer.proxy_path(proj, srcs[idx])
+            if not os.path.exists(fpath):
+                reframer.make_proxy(srcs[idx], fpath)
         size = os.path.getsize(fpath)
         start, end = 0, size - 1
         rng = self.headers.get("Range")
@@ -193,7 +215,7 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/project":
                 self._json({"ok": True, "mtime": save_project(data)})
             elif path == "/api/render":
-                ok, msg = start_render(data.get("shot"), bool(data.get("draft")))
+                ok, msg = start_render(data.get("shot"), bool(data.get("draft")), bool(data.get("export")))
                 self._json({"ok": ok, "message": msg}, 200 if ok else 409)
             else:
                 self.send_error(404)

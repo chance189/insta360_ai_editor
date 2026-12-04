@@ -154,8 +154,9 @@ def nvidia_ok():
         caps["nvidia"] = False
         if "cuda" in caps["hwaccels"] and "scale_cuda" in caps["filters"] and "h264_nvenc" in caps["encoders"]:
             r = subprocess.run([FFMPEG, "-v", "error", "-init_hw_device", "cuda=cu", "-filter_hw_device", "cu",
-                                "-f", "lavfi", "-i", "color=c=black:s=256x128:d=0.2", "-vf",
-                                "format=nv12,hwupload,scale_cuda=128:64", "-c:v", "h264_nvenc", "-f", "null", "-"],
+                                "-f", "lavfi", "-i", "color=c=black:s=512x256:d=0.2", "-vf",
+                                # NVENC rejects frames under ~145 px wide, so the test frame must be bigger than that
+                                "format=nv12,hwupload,scale_cuda=256:128", "-c:v", "h264_nvenc", "-f", "null", "-"],
                                capture_output=True, text=True)
             caps["nvidia"] = r.returncode == 0
     return caps["nvidia"]
@@ -206,7 +207,14 @@ def cmd_doctor(a):
     except Exception as e:  # noqa: BLE001
         print(f"opengl    unavailable ({e}). Renders will use the slow CPU engine.")
     exe = sdk_exe()
-    print(f"insta360  {exe if exe else 'SDK not found under ' + str(sdk_dir()) + ' (stitching uses Insta360 Studio exports instead)'}")
+    if exe:
+        models = sdk_bin() / "models"
+        print(f"insta360  {exe} (built from the SDK source) using {sdk_bin()}" +
+              ("" if models.exists() else "\n          no models/ folder in the SDK bin (AI stitch, denoise, ColorPlus won't work)"))
+    elif sdk_bin():
+        print(f"insta360  MediaSDK found at {sdk_root()}, but MediaSDKTest isn't built yet. Run: rf build-sdk")
+    else:
+        print(f"insta360  no MediaSDK under {sdk_dir()} (stitching uses Insta360 Studio exports instead)")
     try:
         import track
         track.ensure_models()
@@ -352,6 +360,9 @@ ENCODERS = {
     "prores_hq": (["-c:v", "prores_ks", "-profile:v", "3", "-vendor", "apl0", "-pix_fmt", "yuv422p10le"], ".mov", "422"),
     "prores": (["-c:v", "prores_ks", "-profile:v", "2", "-vendor", "apl0", "-pix_fmt", "yuv422p10le"], ".mov", "422"),
     "h265_10bit": (["-c:v", "libx265", "-x265-params", "log-level=error", "-crf", "14", "-preset", "slow", "-pix_fmt", "yuv420p10le", "-tag:v", "hvc1"], ".mp4", "420"),
+    # NVENC on the GPU: several times faster than x265 at 4K; cq 16 keeps it visually transparent
+    "h265_nvenc": (["-c:v", "hevc_nvenc", "-preset", "p7", "-tune", "hq", "-rc", "vbr", "-cq", "16", "-b:v", "0",
+                    "-maxrate", "250M", "-bufsize", "500M", "-profile:v", "main10", "-pix_fmt", "p010le", "-tag:v", "hvc1"], ".mp4", "420"),
     "draft": (["-c:v", "libx264", "-crf", "20", "-preset", "veryfast", "-pix_fmt", "yuv420p"], ".mp4", "420"),
 }
 
@@ -574,6 +585,43 @@ def gpu_available():
         return False, str(e)
 
 
+def render_stamp(shot, proj, w, h, codec):
+    """What a render depends on, so export only re-renders shots that changed."""
+    import hashlib
+    src = shot_source(proj, shot)
+    key = json.dumps({"shot": shot, "w": w, "h": h, "codec": codec, "out": proj.get("output"),
+                      "src": [src, os.path.getmtime(src) if os.path.exists(src) else 0]}, sort_keys=True)
+    return hashlib.sha1(key.encode()).hexdigest()
+
+
+def cmd_export(a):
+    """The whole job after marking: stitch each marked moment in full resolution (only the marked
+    seconds), make the AI angles for marks that don't have shots yet, and render every new or
+    changed shot. Re-running is cheap: finished work is kept."""
+    proj = load_project(a.project)
+    if not proj.get("marks"):
+        die("no marks yet: mark the good parts in the editor first")
+    exe = sdk_exe()
+    todo = [m for m in proj["marks"] if not ((m.get("stitched") or {}).get("file")
+                                            and os.path.exists(resolve_path(proj, m["stitched"]["file"])))]
+    if todo:
+        if not exe:
+            die("the Insta360 SDK isn't built yet. Run: rf build-sdk")
+        st = argparse.Namespace(inputs=[a.project], mark=[m["id"] for m in todo], stitch_type="optflow", no_flowstate=False,
+                                direction_lock=False, no_fusion=False, denoise=a.denoise, size=None, extra=None, force=False)
+        stitch_marks(st, exe)
+    proj = load_project(a.project)
+    have = {(s.get("auto") or {}).get("mark") for s in proj.get("shots") or []}
+    new = [m["id"] for m in proj["marks"] if m["id"] not in have]
+    if new:
+        cmd_autodirect(argparse.Namespace(project=a.project, mark=new, redo=False, redo_analysis=False, style="angles",
+                                          fps=3.0, max_len=7.0, tol=1.5))
+    cmd_render(argparse.Namespace(project=a.project, shot=None, draft=False, engine="auto", changed_only=True))
+    proj = load_project(a.project)
+    _, _, _, out_dir = output_settings(proj, False)
+    print(f"[export] {len(proj.get('shots') or [])} shots in {out_dir}", file=sys.stderr)
+
+
 def cmd_render(a):
     proj = load_project(a.project)
     problems, sources = validate(proj, quiet=True)
@@ -593,6 +641,8 @@ def cmd_render(a):
         if not ok:
             print(f"[render] GPU engine unavailable ({why}); using ffmpeg v360 on the CPU", file=sys.stderr)
     default_blur = float((proj.get("output") or {}).get("motion_blur", 0))
+    rec = Path(out_dir) / ".rendered.json"
+    rendered = json.loads(rec.read_text()) if rec.exists() else {}
     for idx, shot in find_shots(proj, a.shot):
         info = sources[shot_source(proj, shot)]
         out_fps_str, out_fps = out_fps_of(proj, info)
@@ -605,6 +655,10 @@ def cmd_render(a):
                   f"repeat. Slow motion needs footage shot at {out_fps / plan.speed:.0f} fps or more.", file=sys.stderr)
         ext = ENCODERS[codec][1]
         out_path = os.path.join(out_dir, f"{idx + 1:02d}_{shot['name']}{ext}")
+        stamp = render_stamp(shot, proj, out_w, out_h, codec)
+        if getattr(a, "changed_only", False) and os.path.exists(out_path) and rendered.get(Path(out_path).name) == stamp:
+            print(f"[render] {shot['name']}: unchanged, keeping {Path(out_path).name}", file=sys.stderr)
+            continue
         extra = []
         if plan.speed != 1:
             extra.append(f"{plan.speed}x, no audio")
@@ -618,6 +672,8 @@ def cmd_render(a):
             render_gpu(info, plan, out_w, out_h, codec, out_fps_str, out_path)
         else:
             render_ffmpeg(info, plan, out_w, out_h, codec, out_path, interp="line" if a.draft else "lanczos")
+        rendered[Path(out_path).name] = stamp
+        (Path(out_dir) / ".rendered.json").write_text(json.dumps(rendered, indent=1))
         print(f"[render] done in {time.time() - t0:.1f}s", file=sys.stderr)
 
 
@@ -1010,9 +1066,14 @@ def cmd_proxy(a):
 
 
 def cmd_edit(a):
+    if not a.web:  # the desktop app (default)
+        import viewer
+        sys.exit(viewer.run(a.project, selftest=a.selftest, t=a.t, yaw=a.yaw, pitch=a.pitch, fov=a.fov))
     import editor_server
     proj = load_project(a.project)
     for src in project_sources(proj):
+        if editor_server.direct_ok(src, probe(src)):
+            continue  # the browser plays the camera file itself; a proxy is made only if it can't
         dst = proxy_path(proj, src)
         if not os.path.exists(dst):
             make_proxy(src, dst)
@@ -1043,6 +1104,8 @@ def stitched_for(proj, src):
         if not root.exists():
             continue
         for f in sorted(root.glob("*.mp4")):
+            if f.name.endswith(".part.mp4"):
+                continue  # a stitch that's still running or failed
             k = recording_key(f)
             if k != key:
                 continue
@@ -1110,6 +1173,78 @@ def cmd_track(a):
               f"value {tr['value']:.1f}  starts at yaw {p0['lon']:.0f} pitch {p0['lat']:.0f}")
 
 
+ANGLE_ORDER = ("zulu", "faces", "people", "yours", "scenery", "wide", "planet")
+
+
+def angle_shots(m, tracks, samples, start, end, aspect, rate, tol):
+    """Several independent full-length views of one moment, for the editor in Resolve to cut between:
+    Zulu, faces (or people), the pinned subject, scenery, a wide view and a tiny planet. No moves or
+    transitions: each one is a clean, smooth camera."""
+    import numpy as np
+    import track
+    n = len(samples)
+    out = {}
+
+    def follow(tr):
+        ts, yaw, pitch, fov = track.subject_path(tr, start, end, rate=rate, aspect=aspect)
+        return track.fit_keys(ts, yaw, pitch, fov, tol=tol), float(camera.wrap180(np.median(yaw))) if len(yaw) else 0.0
+
+    plain = dict(m, points=[])
+    dog = track.choose_subject(tracks, dict(plain, focus="dog"), n)
+    if dog and dog["kind"] == "dog":
+        out["zulu"] = follow(dog)
+
+    def on_zulu(tr):
+        """Face hits on Zulu's own face, or a 'person' that is really the stroller he rides in."""
+        if not dog or dog["kind"] != "dog":
+            return False
+        near = 0
+        for p in tr["points"]:
+            q = min(dog["points"], key=lambda x: abs(x["t"] - p["t"]))
+            near += abs(q["t"] - p["t"]) < 1.0 and track.ang_dist(q["lon"], q["lat"], p["lon"], p["lat"]) < 30
+        return near > 0.5 * len(tr["points"])
+
+    def human(tr):
+        lat = float(np.median([p["lat"] for p in tr["points"]]))
+        return lat > -25 and not on_zulu(tr)  # the stroller sits low and close; people stand up into the frame
+    people = [tr for tr in tracks if human(tr)]
+    face = track.choose_subject([tr for tr in people if tr["kind"] == "face"], dict(plain, focus="face"), n)
+    if face and len(face["points"]) < 0.5 * n:
+        face = None  # a face glimpsed for a moment makes a tight shot of nothing; follow the whole person instead
+    if face:
+        out["faces"] = follow(face)
+    else:
+        person = track.choose_subject([tr for tr in people if tr["kind"] == "person"], dict(plain, focus="person"), n)
+        if person:
+            out["people"] = follow(person)
+    if m.get("points"):
+        pinned = track.choose_subject(tracks, m, n)
+        if pinned:
+            out["yours"] = follow(pinned)
+    # where the action is, for the wide and planet views
+    main = next((out[k][1] for k in ("zulu", "yours", "faces", "people") if k in out), 0.0)
+    dur = end - start
+    # scenery: down the path (yaw 0 is the direction of travel, 180 where we came from) unless someone is
+    # in the way; side views come last because at a railing or hedge they stare into it from 30 cm
+    dets = [d for s in samples for d in s["dets"]]
+    zulu_at = float(np.median([p["lon"] for p in dog["points"]])) if dog and dog["kind"] == "dog" else None
+
+    def busy(y):
+        near_zulu = zulu_at is not None and abs(camera.wrap180(y - zulu_at)) < 70  # he fills the frame up close
+        return sum(1 for d in dets if track.ang_dist(d["lon"], d["lat"], y, 0) < 40) + (100 if near_zulu else 0)
+    order = (0, 20, -20, 180, 160, -160, 40, -40, 140, -140)
+    along = order[:6]
+    sy = next((y for y in order if busy(y) == 0), min(along, key=lambda y: (busy(y), along.index(y))))
+    out["scenery"] = ([{"t": 0.0, "yaw": float(sy - 6), "pitch": 6, "roll": 0, "fov": 85, "ease": "spline"},
+                       {"t": round(dur, 3), "yaw": float(camera.wrap180(sy + 6)), "pitch": 6, "roll": 0, "fov": 80, "ease": "spline"}], sy)
+    out["wide"] = ([{"t": 0.0, "yaw": round(main, 2), "pitch": -8, "roll": 0, "fov": 125, "distance": 0.3, "ease": "spline"},
+                    {"t": round(dur, 3), "yaw": round(main, 2), "pitch": -8, "roll": 0, "fov": 120, "distance": 0.3, "ease": "spline"}], main)
+    out["planet"] = ([{"t": 0.0, "yaw": round(main, 2), "pitch": -90, "roll": 0, "fov": 120, "distance": 1, "ease": "linear"},
+                      {"t": round(dur, 3), "yaw": round(camera.wrap180(main + 4 * dur), 2), "pitch": -90, "roll": 0, "fov": 120,
+                       "distance": 1, "ease": "linear"}], main)
+    return [(k, out[k][0]) for k in ANGLE_ORDER if k in out]
+
+
 def cmd_autodirect(a):
     import moves
     import track
@@ -1131,14 +1266,29 @@ def cmd_autodirect(a):
         if existing:
             shots[:] = [s for s in shots if s not in existing]
         msrc = mark_source(proj, m)
-        src, is_preview = stitched_for(proj, msrc)
+        st = m.get("stitched") or {}
+        off = 0.0
+        if st.get("file") and os.path.exists(resolve_path(proj, st["file"])):
+            # a per-mark clip from `rf stitch PROJECT`: work in the clip's own time
+            src, is_preview, off = resolve_path(proj, st["file"]), False, float(st.get("offset", 0))
+            m = dict(m, start=float(m["start"]) - off, end=float(m["end"]) - off,
+                     points=[dict(p, t=float(p["t"]) - off) for p in m.get("points") or []])
+        else:
+            src, is_preview = stitched_for(proj, msrc)
         if not src:
-            notes.append(f"{mid}: {Path(msrc).name} isn't stitched yet. Run: rf stitch {Path(msrc).name} --preview")
+            notes.append(f"{mid}: not stitched yet. Run: rf stitch {Path(proj['_path']).name} --mark {mid}")
             continue
         start, end = float(m["start"]), float(m["end"])
         fps = float(a.fps)
         ana = analysis_for(proj, src, start, end, fps, force=a.redo_analysis)
         tracks = track.build_tracks(ana["samples"])
+        if a.style == "angles":
+            for angle, keys in angle_shots(m, tracks, ana["samples"], start, end, ow / oh, fps * 2, float(a.tol)):
+                shot = {"name": f"{mid}_{angle}", "source": rel_ref(proj, src), "in": round(start, 3), "out": round(end, 3),
+                        "note": f"{mid} {angle}: {m.get('note') or ''}".strip(), "keyframes": keys,
+                        "auto": {"mark": mid, "subject": angle}}
+                made.append(shot)
+            continue
         subject = track.choose_subject(tracks, m, len(ana["samples"]))
         kind = subject["kind"] if subject else "scenic"
         windows = track.pick_windows(ana["samples"], subject, start, end, float(a.max_len))
@@ -1158,7 +1308,8 @@ def cmd_autodirect(a):
         if is_preview:
             notes.append(f"{mid}: framed on the low-res preview stitch. Before the final render, stitch full res "
                          f"(rf stitch VID_....insv) and run rf relink")
-    made.sort(key=lambda s: (s.get("source", ""), s["in"]))
+    if a.style != "angles":
+        made.sort(key=lambda s: (s.get("source", ""), s["in"]))
     if a.style == "insta" and made:
         if made[0]["out"] - made[0]["in"] >= 3:
             moves.planet_in(made[0])
@@ -1170,6 +1321,10 @@ def cmd_autodirect(a):
             if (s_.get("auto") or {}).get("subject") == "face" and s_["out"] - s_["in"] >= 3:
                 moves.push_in(s_, amount=0.88)
     shots.extend(made)
+    if all(s_.get("auto") for s_ in shots):  # keep the list grouped by moment, angles in a fixed order
+        pos = {m_.get("id"): i for i, m_ in enumerate(proj.get("marks") or [])}
+        rank = {k: i for i, k in enumerate(ANGLE_ORDER)}
+        shots.sort(key=lambda s_: (pos.get(s_["auto"].get("mark"), 1e9), rank.get(s_["auto"].get("subject"), 99), s_["in"]))
     save_project(proj)
     for s_ in made:
         print(f"  + {s_['name']:<22} {fmt_time(s_['in'])}-{fmt_time(s_['out'])}  {len(s_['keyframes'])} keys")
@@ -1217,21 +1372,143 @@ def sdk_dir():
     return Path(env) if env else HERE.parent / "insta360-sdk" / ("windows" if os.name == "nt" else "linux")
 
 
-def sdk_exe():
+SDK_BUILD = HERE / "sdk_build"
+
+
+def sdk_root():
+    """The MediaSDK package folder (holds bin/ with MediaSDK.dll + models, include/, lib/, example/)."""
     d = sdk_dir()
-    name = "MediaSDKTest.exe" if os.name == "nt" else "MediaSDKTest"
     if not d.exists():
         return None
-    hits = sorted(d.rglob(name), key=lambda p: len(p.parts))
+    lib = "MediaSDK.dll" if os.name == "nt" else "libMediaSDK.so"
+    hits = sorted((p.parent.parent for p in d.rglob(lib) if p.parent.name == "bin"), key=lambda p: len(p.parts))
     return hits[0] if hits else None
 
 
+def sdk_bin():
+    root = sdk_root()
+    return root / "bin" if root else None
+
+
+def sdk_exe():
+    """Our own build of the SDK's MediaSDKTest demo (`rf build-sdk`). The prebuilt exe in the SDK
+    package is never run."""
+    exe = SDK_BUILD / ("MediaSDKTest.exe" if os.name == "nt" else "MediaSDKTest")
+    return exe if exe.exists() and sdk_bin() else None
+
+
 def sdk_env(exe):
+    # Only the MediaSDK's own bin folder: the CameraSDK and MetaDataSDK packages next to it ship
+    # different builds of CameraSDK.dll / msvcp140.dll that must not shadow the MediaSDK's copies.
+    # REFRAMER_SDK_BIN tells sdk_shim.cc where to load MediaSDK.dll and its dependencies from.
     env = dict(os.environ)
-    libdirs = {str(exe.parent)} | {str(p.parent) for p in sdk_dir().rglob("*.dll" if os.name == "nt" else "*.so*")}
     key = "PATH" if os.name == "nt" else "LD_LIBRARY_PATH"
-    env[key] = os.pathsep.join(sorted(libdirs) + [env.get(key, "")])
+    env[key] = os.pathsep.join([str(sdk_bin()), env.get(key, "")])
+    env["REFRAMER_SDK_BIN"] = str(sdk_bin())
     return env
+
+
+def cmd_build_sdk(a):
+    """Compile the SDK's example/main.cc (unchanged, wrapped by sdk_shim.cc) into sdk_build/."""
+    if os.name != "nt":
+        die("build-sdk is Windows-only for now")
+    root = sdk_root()
+    if not root:
+        die(f"no MediaSDK (bin/MediaSDK.dll) under {sdk_dir()}")
+    for need in (root / "example" / "main.cc", root / "lib" / "MediaSDK.lib", root / "include" / "stitcher" / "ins_stitcher.h"):
+        if not need.exists():
+            die(f"SDK package is missing {need}")
+    vswhere = Path(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")) / "Microsoft Visual Studio/Installer/vswhere.exe"
+    vs = ""
+    if vswhere.exists():
+        vs = subprocess.run([str(vswhere), "-latest", "-products", "*", "-requires",
+                             "Microsoft.VisualStudio.Component.VC.Tools.x86.x64", "-property", "installationPath"],
+                            capture_output=True, text=True).stdout.strip()
+    vcvars = Path(vs) / "VC/Auxiliary/Build/vcvars64.bat" if vs else None
+    if not vcvars or not vcvars.exists():
+        die("Visual Studio C++ build tools not found (install the 'Desktop development with C++' workload)")
+    SDK_BUILD.mkdir(exist_ok=True)
+    script = SDK_BUILD / "_build.cmd"
+    script.write_text("\r\n".join([
+        "@echo off",
+        f'call "{vcvars}" >nul || exit /b 1',
+        f'cd /d "{SDK_BUILD}"',
+        f'cl /nologo /std:c++17 /EHsc /O2 /MD /utf-8 /DNOMINMAX /DWIN32=1 /D_WINDOWS /I "{root / "include" / "stitcher"}" '
+        f'/I "{root / "example"}" "{HERE / "sdk_shim.cc"}" /Fe:MediaSDKTest.exe '
+        f'/link "{root / "lib" / "MediaSDK.lib"}" delayimp.lib /DELAYLOAD:MediaSDK.dll shell32.lib',
+    ]) + "\r\n", encoding="utf-8")
+    print(f"[build-sdk] compiling {root / 'example' / 'main.cc'} with {vcvars.parents[3].name}", file=sys.stderr)
+    r = subprocess.run(["cmd", "/c", str(script)], capture_output=True, text=True)
+    out = "\n".join(l for l in (r.stdout + r.stderr).splitlines() if l.strip() and "vswhere" not in l
+                    and "operable program" not in l and l.strip() != "sdk_shim.cc")
+    if out:
+        print(out, file=sys.stderr)
+    if r.returncode != 0 or not (SDK_BUILD / "MediaSDKTest.exe").exists():
+        die("build failed")
+    print(SDK_BUILD / "MediaSDKTest.exe")
+
+
+def native_stitch_size(inputs):
+    """Equirect size that keeps every sensor pixel. The SDK defaults to 1920x960 when -output_size is
+    left out, so full-resolution stitches always pass this explicitly.
+    X3 style: one 2:1 stream per file with both lenses side by side (5760x2880 -> 5760x2880).
+    X4/X5 style: two square fisheye streams in one file (2x 3840x3840 -> 7680x3840)."""
+    widths = []
+    for path in inputs:
+        r = subprocess.run([FFPROBE, "-v", "error", "-select_streams", "v", "-show_entries", "stream=width,height",
+                            "-of", "json", str(path)], capture_output=True, text=True)
+        if r.returncode != 0:
+            die(f"ffprobe failed on {path}: {r.stderr.strip()}")
+        streams = [s for s in json.loads(r.stdout).get("streams", []) if s.get("height", 0) >= 960]
+        if not streams:
+            die(f"no full-resolution video stream in {path}")
+        top = max(s["height"] for s in streams)
+        widths += [s["width"] for s in streams if s["height"] == top]  # skip any small preview track
+    w = sum(widths) // 2 * 2
+    return f"{w}x{w // 2}"
+
+
+def vid_for_lrv(path):
+    """LRV_20261203_074512_01_001.lrv -> the VID_20261203_074512_00_001.insv of the same recording."""
+    p = Path(path)
+    key = recording_key(p)
+    if not key:
+        die(f"{p.name}: can't read the recording date/time/clip from the name")
+    hits = sorted(f for f in p.parent.glob("VID_*.insv") if recording_key(f) == key)
+    if not hits:
+        die(f"{p.name}: no VID_*.insv of the same recording ({key}) next to it")
+    return str(hits[0])
+
+
+def run_sdk(cmd, exe):
+    """MediaSDKTest exits 0 even when stitching fails; errors only appear as 'error: ...' lines on stdout.
+    Stream its output and return the error lines."""
+    errors = []
+    p = subprocess.Popen(cmd, cwd=str(sdk_bin()), env=sdk_env(exe), stdout=subprocess.PIPE,
+                         stderr=subprocess.STDOUT, bufsize=0)
+    line, on_progress = b"", False
+    while True:
+        ch = p.stdout.read(1)
+        if not ch:
+            break
+        if ch in (b"\r", b"\n"):
+            txt = line.decode("utf-8", "replace").strip()
+            if txt.startswith("process ="):
+                print(f"\r[stitch] {txt[len('process = '):]:>4}", end="", file=sys.stderr, flush=True)
+                on_progress = True
+            elif txt and not txt.startswith("progress:"):
+                print(("\n" if on_progress else "") + f"  sdk: {txt}", file=sys.stderr)
+                on_progress = False
+                if txt.lower().startswith(("error", "can not find")):
+                    errors.append(txt)
+            line = b""
+        else:
+            line += ch
+    p.wait()
+    print("", file=sys.stderr)
+    if p.returncode != 0:
+        errors.append(f"exit code {p.returncode}")
+    return errors
 
 
 def lens_inputs(path):
@@ -1248,15 +1525,23 @@ def lens_inputs(path):
 def cmd_stitch(a):
     exe = sdk_exe()
     if not exe:
-        die(f"MediaSDKTest not found under {sdk_dir()}. Put the Insta360 SDK there (or set REFRAMER_SDK).")
+        if not sdk_bin():
+            die(f"no Insta360 MediaSDK under {sdk_dir()}. Put the SDK there (or set REFRAMER_SDK).")
+        die("MediaSDKTest isn't built yet. Run: rf build-sdk")
     if a.sdk_help:
-        r = subprocess.run([str(exe), "-help"], capture_output=True, text=True, cwd=str(exe.parent), env=sdk_env(exe))
-        print(r.stdout + r.stderr)
+        # -help prints the table, then complains about the missing input and exits -1; that's expected
+        r = subprocess.run([str(exe), "-help"], capture_output=True, cwd=str(sdk_bin()), env=sdk_env(exe))
+        print((r.stdout + r.stderr).decode("utf-8", "replace"))
         return
     if not a.inputs:
-        die("give the .insv file(s) to stitch")
+        die("give the .insv file(s) to stitch (or the LRV of the recording), or a project to stitch its marks")
+    if len(a.inputs) == 1 and a.inputs[0].lower().endswith(".json"):
+        return stitch_marks(a, exe)
     for src in a.inputs:
-        if Path(src).suffix.lower() != ".insv":
+        if Path(src).suffix.lower() == ".lrv" and not a.from_lrv:
+            src = vid_for_lrv(src)
+            print(f"[stitch] LRV -> {Path(src).name}", file=sys.stderr)
+        if Path(src).suffix.lower() != ".insv" and not (a.from_lrv and Path(src).suffix.lower() == ".lrv"):
             die(f"{src}: the SDK stitches .insv files (find the VID_*.insv that goes with an LRV)")
         ins = lens_inputs(src)
         info = probe(ins[0])
@@ -1264,7 +1549,9 @@ def cmd_stitch(a):
         day = Path(ins[0]).resolve().parent
         out_dir = Path(a.out_dir) if a.out_dir else day / "360"
         out_dir.mkdir(parents=True, exist_ok=True)
+        size = a.size or ("2880x1440" if a.preview else native_stitch_size(ins))
         cmd = [str(exe), "-inputs", *[str(Path(i).resolve()) for i in ins]]
+        part = None
         if a.frames:
             t0, t1 = (float(x) for x in a.frames.split("-"))
             idx = range(int(t0 * info["fps"]), int(t1 * info["fps"]) + 1)
@@ -1276,33 +1563,130 @@ def cmd_stitch(a):
             out = img_dir
         else:
             out = out_dir / (stem + ("_preview" if a.preview else "") + ".mp4")
-            cmd += ["-output", str(out)]
-        size = a.size or ("2880x1440" if a.preview else None)
-        if size:
-            cmd += ["-output_size", size]
-        cmd += ["-stitch_type", a.stitch_type]
-        if not a.no_flowstate:
-            cmd += ["-enable_flowstate"]
-        if a.direction_lock:
-            cmd += ["-enable_directionlock"]
-        w = int(size.split("x")[0]) if size else 99999
-        if w > 4096 and not a.frames:  # the SDK's hardware H.264 encoder stops at 4096 wide
+            if out.exists() and not a.force:
+                die(f"{out} already exists. Stitched files are kept; pass --force to stitch it again")
+            part = out.with_name(out.stem + ".part.mp4")  # renamed on success, so autodirect never sees a half file
+            cmd += ["-output", str(part.resolve())]
+        cmd += sdk_flags(a, size)
+        w = int(size.split("x")[0])
+        if (w > 4096 or a.h265) and not a.frames:  # the SDK's hardware H.264 encoder stops at 4096 wide
             cmd += ["-enable_h265_encoder"]
+        if a.ten_bit:
+            cmd += ["-enable_10bit"]  # falls back to 8-bit on 8-bit footage
         if a.bitrate:
             cmd += ["-bitrate", str(int(float(a.bitrate) * 1e6))]
         elif a.preview:
             cmd += ["-bitrate", "20000000"]
-        models = exe.parent / "models"
-        if a.stitch_type == "aistitch" and models.exists():
-            cmd += ["-model_root_dir", str(models)]
         cmd += a.extra or []
+        print(f"[stitch] {info['duration'] / 60:.1f} min of footage -> {size} "
+              f"{'preview ' if a.preview else ''}{'frames' if a.frames else 'video'}", file=sys.stderr)
         print(f"[stitch] {' '.join(cmd if len(' '.join(cmd)) < 600 else cmd[:6] + ['...'])}", file=sys.stderr)
         t = time.time()
-        r = subprocess.run(cmd, cwd=str(exe.parent), env=sdk_env(exe))
-        if r.returncode != 0:
-            die(f"MediaSDKTest failed (exit {r.returncode}). Run `rf stitch --sdk-help` and check the flags above.")
+        errors = run_sdk(cmd, exe)
+        if part is not None:
+            if errors or not part.exists() or part.stat().st_size == 0:
+                die("MediaSDKTest failed: " + ("; ".join(errors) or "no output written") +
+                    (f"\n  partial output left at {part}" if part.exists() else "") +
+                    "\n  Run `rf stitch --sdk-help` and check the flags above.")
+            os.replace(part, out)
+        elif errors or not any(Path(out).iterdir()):
+            die("MediaSDKTest failed: " + ("; ".join(errors) or "no frames written"))
         print(f"[stitch] {out}  ({(time.time() - t) / 60:.1f} min for {info['duration'] / 60:.1f} min of footage)",
               file=sys.stderr)
+        print(str(out))
+
+
+MARK_PAD = 1.0  # seconds stitched either side of a mark, so shots can start a little early or run a little long
+
+
+def sdk_flags(a, size):
+    """Quality flags shared by every stitch."""
+    cmd = ["-output_size", size, "-stitch_type", a.stitch_type]
+    cmd += ["-disable_flowstate"] if a.no_flowstate else ["-enable_flowstate"]  # SDK default is on
+    if a.direction_lock:
+        cmd += ["-enable_directionlock"]
+    if not a.no_fusion:
+        cmd += ["-enable_stitchfusion"]  # Studio's "Image Fusion": evens out color across the seam (Studio default)
+    if getattr(a, "denoise", False):
+        cmd += ["-enable_denoise"]
+    models = sdk_bin() / "models"
+    if models.exists():
+        cmd += ["-model_root_dir", str(models) + os.sep]  # the SDK needs the trailing separator
+    return cmd
+
+
+def stitch_marks(a, exe):
+    """Stitch only the marked moments, at full resolution, into one clip per mark:
+    360/<VID stem>_<mark id>.mp4. The SDK exports the range as frames (it seeks, so the cost is the
+    length of the mark, not of the recording); those are encoded into a high-quality clip with the
+    camera audio, and the mark records the clip and its offset so autodirect works in clip time."""
+    proj = load_project(a.inputs[0])
+    marks = [m for m in proj.get("marks") or [] if not a.mark or m.get("id") in a.mark]
+    if not marks:
+        die("no marks to stitch" + (f" with ids {a.mark}" if a.mark else ""))
+    out_dir = Path(proj["_dir"]) / "360"
+    out_dir.mkdir(exist_ok=True)
+    total = sum(float(m["end"]) - float(m["start"]) + 2 * MARK_PAD for m in marks)
+    print(f"[stitch] {len(marks)} marks, {total:.0f} s of footage; roughly {8 * len(marks) + 17 * total:.0f} s at 8K",
+          file=sys.stderr)
+    for m in marks:
+        mid = m.get("id")
+        st = m.get("stitched") or {}
+        if st.get("file") and os.path.exists(resolve_path(proj, st["file"])) and not a.force:
+            print(f"[stitch] {mid}: already stitched ({st['file']})", file=sys.stderr)
+            continue
+        src = mark_source(proj, m)
+        if Path(src).suffix.lower() == ".lrv":
+            src = vid_for_lrv(src)
+        if Path(src).suffix.lower() != ".insv":
+            die(f"{mid}: source {Path(src).name} is not an LRV or INSV")
+        ins = lens_inputs(src)
+        info = probe(ins[0])
+        fps = info["fps"]
+        i0 = max(0, int(round((float(m["start"]) - MARK_PAD) * fps)))
+        i1 = min(int((info["duration"] - 0.05) * fps), int(round((float(m["end"]) + MARK_PAD) * fps)))
+        size = a.size or native_stitch_size(ins)
+        out = out_dir / f"{Path(ins[0]).stem}_{mid}.mp4"
+        tmp = out_dir / f"_frames_{Path(ins[0]).stem}_{mid}"
+        if tmp.exists():
+            shutil.rmtree(tmp)
+        tmp.mkdir()
+        print(f"[stitch] {mid}: {fmt_time(i0 / fps)}-{fmt_time(i1 / fps)} of {Path(ins[0]).name} -> {size}",
+              file=sys.stderr)
+        t = time.time()
+        for c0 in range(i0, i1 + 1, 2400):  # one SDK run per chunk keeps the command line short
+            c1 = min(i1, c0 + 2399)
+            cmd = [str(exe), "-inputs", *[str(Path(i).resolve()) for i in ins], "-image_sequence_dir", str(tmp.resolve()),
+                   "-image_type", "jpg", "-export_frame_index", "-".join(str(i) for i in range(c0, c1 + 1))]
+            cmd += sdk_flags(a, size) + (a.extra or [])
+            errors = run_sdk(cmd, exe)
+            if errors:
+                die(f"{mid}: MediaSDKTest failed: " + "; ".join(errors))
+        got = len(list(tmp.glob("*.jpg")))
+        if got < (i1 - i0 + 1) * 0.98:
+            die(f"{mid}: the SDK wrote {got} of {i1 - i0 + 1} frames (left in {tmp})")
+        # High-quality intermediate: 4:2:0 HEVC at near-transparent quality, GPU if it can, else x265.
+        venc = (["-c:v", "hevc_nvenc", "-preset", "p7", "-tune", "hq", "-rc", "vbr", "-cq", "14", "-b:v", "0",
+                 "-profile:v", "main10", "-pix_fmt", "p010le"] if nvidia_ok() else
+                ["-c:v", "libx265", "-preset", "medium", "-crf", "12", "-pix_fmt", "yuv420p10le",
+                 "-x265-params", "log-level=error"])
+        part = out.with_name(out.stem + ".part.mp4")
+        cmd = [FFMPEG, "-v", "error", "-stats", "-y", "-framerate", info["fps_str"], "-start_number", str(i0),
+               "-i", str(tmp / "%d.jpg")]
+        if info["has_audio"]:
+            cmd += ["-ss", f"{i0 / fps:.6f}", "-t", f"{(i1 - i0 + 1) / fps:.6f}", "-i", ins[0], "-map", "0:v", "-map", "1:a:0",
+                    "-c:a", "aac", "-b:a", "320k", "-shortest"]
+        cmd += venc + ["-tag:v", "hvc1", "-color_range", "tv", "-colorspace", "bt709", "-color_trc", "bt709",
+                       "-color_primaries", "bt709", "-movflags", "+faststart", str(part)]
+        run(cmd)
+        os.replace(part, out)
+        shutil.rmtree(tmp)  # the JPEGs were only this command's scratch; the clip holds the same frames
+        proj = load_project(proj["_path"])  # re-read: the editor may have saved meanwhile
+        for pm in proj.get("marks") or []:
+            if pm.get("id") == mid:
+                pm["stitched"] = {"file": rel_ref(proj, str(out)), "offset": round(i0 / fps, 6)}
+        save_project(proj)
+        print(f"[stitch] {mid}: {out}  ({(time.time() - t) / 60:.1f} min)", file=sys.stderr)
         print(str(out))
 
 
@@ -1317,7 +1701,8 @@ def cmd_init(a):
     lrvs = sorted(p for p in day.rglob("*") if p.suffix.lower() == ".lrv")
     stitched = sorted(p for p in (day / "360").glob("*.mp4")) if (day / "360").exists() else []
     media = [p.relative_to(day).as_posix() for p in lrvs + stitched]
-    proj = {"output": {"width": 3840, "height": 2160, "codec": "prores_hq", "dir": "renders", "motion_blur": 0},
+    codec = "h265_nvenc" if nvidia_ok() else "h265_10bit"
+    proj = {"output": {"width": 3840, "height": 2160, "codec": codec, "dir": "renders", "motion_blur": 0},
             "media": media, "marks": [], "shots": []}
     if stitched:
         proj["source"] = stitched[0].relative_to(day).as_posix()
@@ -1358,7 +1743,9 @@ def main():
     s = sub.add_parser("autodirect"); s.add_argument("project"); s.add_argument("--mark", nargs="*")
     s.add_argument("--redo", action="store_true", help="replace this mark's existing auto shots")
     s.add_argument("--redo-analysis", action="store_true", help="re-run detection instead of using the cache")
-    s.add_argument("--style", choices=["clean", "insta"], default="clean")
+    s.add_argument("--style", choices=["angles", "clean", "insta"], default="angles",
+                   help="angles: several full-length views per mark, no transitions (default); clean: one followed "
+                        "shot per window; insta: clean plus planet intro, whips and push-ins baked in")
     s.add_argument("--fps", type=float, default=3.0); s.add_argument("--max-len", type=float, default=7.0)
     s.add_argument("--tol", type=float, default=1.5, help="degrees the fitted curve may stray from the subject path")
     s.set_defaults(fn=cmd_autodirect)
@@ -1368,11 +1755,22 @@ def main():
     s.add_argument("--at", type=float); s.add_argument("--turns", type=int); s.add_argument("--amount", type=float)
     s.set_defaults(fn=cmd_move)
     s = sub.add_parser("relink"); s.add_argument("project"); s.set_defaults(fn=cmd_relink)
+    s = sub.add_parser("build-sdk"); s.set_defaults(fn=cmd_build_sdk)
+    s = sub.add_parser("export"); s.add_argument("project")
+    s.add_argument("--denoise", action="store_true", help="SDK temporal denoise (dim indoor footage)")
+    s.set_defaults(fn=cmd_export)
     s = sub.add_parser("stitch"); s.add_argument("inputs", nargs="*")
     s.add_argument("--preview", action="store_true", help="low-res 2880x1440 stitch for marking and scouting")
     s.add_argument("--size", help="WxH, 2:1 (default: native)"); s.add_argument("--bitrate", help="Mb/s")
     s.add_argument("--stitch-type", default="optflow", choices=["optflow", "dynamicstitch", "aistitch"])
     s.add_argument("--no-flowstate", action="store_true"); s.add_argument("--direction-lock", action="store_true")
+    s.add_argument("--no-fusion", action="store_true", help="skip stitch fusion (seam color matching)")
+    s.add_argument("--h265", action="store_true", help="H.265 even when H.264 would do (always on above 4096 wide)")
+    s.add_argument("--ten-bit", action="store_true", help="10-bit export from 10-bit footage")
+    s.add_argument("--force", action="store_true", help="stitch again even if the output exists")
+    s.add_argument("--denoise", action="store_true", help="SDK temporal denoise (helps dim indoor footage)")
+    s.add_argument("--mark", nargs="*", help="with a project: only these marks")
+    s.add_argument("--from-lrv", action="store_true", help="stitch the low-res LRV itself (fast 360 preview for browsing and framing)")
     s.add_argument("--frames", help="START-END seconds: export only that range as a jpg sequence (experimental)")
     s.add_argument("--out-dir"); s.add_argument("--sdk-help", action="store_true", help="print MediaSDKTest -help")
     s.add_argument("--extra", nargs="*", help="extra MediaSDKTest flags, passed through")
@@ -1387,9 +1785,16 @@ def main():
     s = sub.add_parser("proxy"); s.add_argument("project"); s.add_argument("--force", action="store_true")
     s.set_defaults(fn=cmd_proxy)
     s = sub.add_parser("edit"); s.add_argument("project"); s.add_argument("--port", type=int, default=8360)
-    s.add_argument("--no-browser", action="store_true"); s.set_defaults(fn=cmd_edit)
+    s.add_argument("--no-browser", action="store_true")
+    s.add_argument("--web", action="store_true", help="the older browser editor (shots and keyframes) instead of the app")
+    s.add_argument("--t", type=float, help="open at this time (s)"); s.add_argument("--yaw", type=float)
+    s.add_argument("--pitch", type=float); s.add_argument("--fov", type=float)
+    s.add_argument("--selftest", help="open, wait for video, save a screenshot to this file, quit")
+    s.set_defaults(fn=cmd_edit)
     s = sub.add_parser("render"); s.add_argument("project"); s.add_argument("--shot"); s.add_argument("--draft", action="store_true")
-    s.add_argument("--engine", choices=["auto", "gpu", "ffmpeg"], default="auto"); s.set_defaults(fn=cmd_render)
+    s.add_argument("--engine", choices=["auto", "gpu", "ffmpeg"], default="auto")
+    s.add_argument("--changed-only", action="store_true", help="skip shots whose render is up to date")
+    s.set_defaults(fn=cmd_render)
     a = p.parse_args()
     if a.cmd != "setup" and not in_venv() and not os.environ.get("REFRAMER_NO_VENV"):
         vp = venv_python()

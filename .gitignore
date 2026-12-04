@@ -33,3 +33,8 @@ Thumbs.db
 desktop.ini
 .vscode/
 .idea/
+
+# Local footage and test clips, never pushed
+/media/
+/_selftest/
+/tools/reframer/sdk_build/

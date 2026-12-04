@@ -290,7 +290,7 @@ def choose_subject(tracks, mark, n_samples):
 
 FRAMING = {  # (pitch offset as a fraction of vertical fov, fov per degree of subject size, fov range)
     "face": (-0.12, 4.5, (45, 85)),
-    "dog": (0.10, 3.2, (50, 95)),
+    "dog": (0.20, 3.0, (55, 120)),   # Zulu often rides ~30 cm from the lens: aim above his centre, allow wide
     "person": (0.04, 2.2, (55, 100)),
     "point": (0.0, 0.0, (70, 70)),
 }

@@ -17,11 +17,12 @@ LRV files ──you mark (M) in the editor──▶ edit.json marks
 
 ## Setup (Windows, once)
 
-1. Put this folder in the project folder Claude Code works in as `tools/reframer`, and the SDK in
-   `tools/insta360-sdk/windows/`. Add the line `@tools/reframer/CLAUDE.md` to your project's
-   CLAUDE.md.
+1. The code lives in `tools/reframer/`. Unzip the Insta360 MediaSDK into
+   `tools/insta360-sdk/windows/` (it's gitignored; `rf` finds `MediaSDKTest.exe` anywhere under
+   it). The prebuilt `MediaSDKTest.exe` in the SDK is never run: `reframer.py build-sdk` compiles
+   it from the SDK's own source (needs Visual Studio 2022 with the C++ workload). Day folders with footage go in `media/` (gitignored).
 2. Install Python 3.10+ and ffmpeg 6+ (`winget install Gyan.FFmpeg`).
-3. `python tools/reframer/reframer.py setup`
+3. `python tools/reframer/reframer.py setup`, then `python tools/reframer/reframer.py build-sdk`
 
 Setup makes a venv at `tools/reframer/.venv`, installs the dependencies there, downloads the face
 and object detection models (YuNet and NanoDet from the OpenCV model zoo), and prints a machine

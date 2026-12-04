@@ -1,4 +1,6 @@
 # Do not parse these they are large globs, we will need to 
 # add these manually to a pull from the repo
+windows/*
+linux/*
 Windows/*
 Linux/*

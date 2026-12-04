@@ -115,7 +115,11 @@
       <button id="btnPoint" title="P">Focus point here (P)</button>
       <button id="btnClearPts">Clear points</button>
     </div>
-    <div class="help" style="padding:0 12px 10px">Press M at the start of something worth keeping and M again at the end. The note and focus tell Claude what to follow. A focus point (P, or Alt+click on the 360 map) pins the exact subject.</div>
+    <div class="help" style="padding:0 12px 10px">Press M at the start of something worth keeping and M again at the end. The note and focus tell Claude what to follow. A focus point (P, or Alt+click on the lens map) pins the exact subject.</div>
+    <div class="rowbtns">
+      <button id="btnExport" class="primary" title="Stitch the marked moments in 8K, make the AI angles, render them all">Export marks</button>
+    </div>
+    <div class="help" style="padding:0 12px 10px">Export stitches only the marked seconds at full quality, then makes several angles of each one (Zulu, faces, scenery, wide, tiny planet, plus yours if you pinned points) as separate 4K files for Resolve. No transitions are baked in.</div>
   </div>
 </aside>
 
@@ -188,6 +192,23 @@ const shotSrc = (s) => (s && s._src != null ? s._src : (S.defaultSrc ?? 0));
 const marks = () => (S.proj && S.proj.marks) || [];
 const curMark = () => marks()[S.mark] || null;
 const isRaw = () => !!(src() && src().raw);
+const lensOf = () => (src() && src().raw && src().lens) || null;   // raw LRV we can show as a live 360
+const isFlat = () => isRaw() && !lensOf();                          // raw file we can only show as-is
+// direction <-> position on the raw dual-fisheye frame (0..1 units), same model as the shader
+function lonlatToFish(L, lon, lat) {
+  const la = lat * Math.PI / 180, lo = lon * Math.PI / 180;
+  const x = Math.cos(la) * Math.sin(lo), y = Math.sin(la), z = Math.cos(la) * Math.cos(lo);
+  const front = z >= 0, c = front ? L.front : L.back, lx = front ? x : -x, lz = front ? z : -z;
+  const t = Math.acos(Math.max(-1, Math.min(1, lz))), ph = Math.atan2(y, lx), r = t / (L.edge_deg * Math.PI / 180);
+  return [c[0] + Math.cos(ph) * c[2] * r, c[1] - Math.sin(ph) * c[3] * r];
+}
+function fishToLonLat(L, u, v) {
+  const front = u >= 0.5, c = front ? L.front : L.back;
+  const dx = (u - c[0]) / c[2], dy = -(v - c[1]) / c[3], t = Math.hypot(dx, dy) * L.edge_deg * Math.PI / 180, ph = Math.atan2(dy, dx);
+  let x = Math.sin(t) * Math.cos(ph), y = Math.sin(t) * Math.sin(ph), z = Math.cos(t);
+  if (!front) { x = -x; z = -z; }
+  return { lon: Math.atan2(x, z) * 180 / Math.PI, lat: Math.asin(Math.max(-1, Math.min(1, y))) * 180 / Math.PI };
+}
 const rate = (s) => Math.max(0.0625, Math.min(16, (s && +s.speed) || 1));
 function keys() {
   const s = curShot();
@@ -233,8 +254,12 @@ async function load(keepSelection) {
   let idx = keepSelection && prevShotName ? shots().findIndex((s) => s.name === prevShotName) : -1;
   if (idx < 0) idx = shots().length ? 0 : -1;
   S.undo = []; S.redo = []; setDirty(false); invalidate();
+  if (!keepSelection) {  // open on the camera file, ready to watch and mark
+    const cam = S.sources.findIndex((x) => x.lens);
+    if (cam >= 0) { idx = -1; setTab("marks"); S.cam = { yaw: 0, pitch: 0, roll: 0, fov: 100, distance: 0 }; setSource(cam); }
+  }
   selectShot(idx, true);
-  if (idx < 0 && S.sources.length) setSource(S.defaultSrc ?? 0);
+  if (idx < 0 && S.srcIdx < 0 && S.sources.length) setSource(S.defaultSrc ?? 0);
 }
 
 function cleanJSON() {
@@ -265,9 +290,26 @@ $("btnTakeDisk").onclick = async () => { $("banner").style.display = "none"; awa
 $("btnKeepMine").onclick = async () => { $("banner").style.display = "none"; await save(); };
 
 // ---------------------------------------------------------------- source / selection
+// Play the camera file itself when the browser can (Chrome/Edge decode HEVC on the GPU); otherwise fall
+// back to a low-res H.264 proxy, made once on first use.
+function loadVideo(i) {
+  const sc = S.sources[i];
+  vid.onerror = null;
+  if (sc.direct && !sc.noDirect) {
+    vid.onerror = () => {
+      if (!vid.src.includes("direct=1")) return;
+      sc.noDirect = true; toast("This browser can't play the camera file directly; making a preview copy (one time, ~1 min)...", 8000);
+      const t = vid.currentTime; vid.src = sc.proxy;
+      vid.addEventListener("loadedmetadata", () => seek(t), { once: true });
+    };
+    vid.src = sc.direct;
+  } else vid.src = sc.proxy;
+  S.newFrame = true;
+}
 function setSource(i) {
   if (i === S.srcIdx || !S.sources[i]) return;
-  S.srcIdx = i; vid.src = S.sources[i].proxy; S.newFrame = true;
+  S.srcIdx = i; loadVideo(i);
+  if (lensOf() && S.cam.distance) S.cam.distance = 0;
   vid.addEventListener("loadedmetadata", () => { const s = curShot(); seek(s ? s.in : 0); }, { once: true });
 }
 function selectShot(i, keepPlayhead) {
@@ -427,7 +469,7 @@ function markAtPlayhead() {
   return marks().findIndex((m) => shotSrc(m) === S.srcIdx && t >= m.start - 1e-3 && t <= m.end + 1e-3);
 }
 function addPoint(yaw, pitch) {
-  if (isRaw()) { toast("Focus points need a stitched 360 file (raw camera views have no fixed directions)"); return; }
+  if (isFlat()) { toast("Focus points need a 360 view of this file"); return; }
   let i = curMark() && shotSrc(curMark()) === S.srcIdx && vid.currentTime >= curMark().start - 1e-3 && vid.currentTime <= curMark().end + 1e-3 ? S.mark : markAtPlayhead();
   if (i < 0) { toast("Put the playhead inside a mark first"); return; }
   const m = marks()[i];
@@ -476,7 +518,7 @@ function startSeq() {
     vid.addEventListener("seeked", () => { if (S.seq) { vid.playbackRate = rate(s); vid.play(); } }, { once: true });
   };
   const want = shotSrc(s);
-  if (want !== S.srcIdx) { S.srcIdx = want; vid.src = S.sources[want].proxy; S.newFrame = true; vid.addEventListener("loadedmetadata", go, { once: true }); }
+  if (want !== S.srcIdx) { S.srcIdx = want; loadVideo(want); vid.addEventListener("loadedmetadata", go, { once: true }); }
   else go();
 }
 function stopSeq() { S.seq = null; vid.pause(); vid.playbackRate = 1; }
@@ -567,10 +609,17 @@ async function pollRender() {
   const d = await (await fetch("/api/render")).json();
   const last = d.log.length ? d.log[d.log.length - 1] : "";
   $("renderStatus").textContent = d.running ? `Rendering ${d.label}: ${last}` : d.code === 0 ? `Rendered ${d.label}` : d.code != null ? `Render failed: ${last}` : "";
-  $("btnDraft").disabled = $("btnFinal").disabled = d.running;
+  $("btnDraft").disabled = $("btnFinal").disabled = $("btnExport").disabled = d.running;
   if (d.running) setTimeout(pollRender, 1000);
 }
 $("btnDraft").onclick = () => render(true); $("btnFinal").onclick = () => render(false);
+$("btnExport").onclick = async () => {
+  if (!marks().length) { toast("Mark something first (M at the start, M at the end)"); return; }
+  if (S.dirty) await save();
+  const r = await fetch("/api/render", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ export: true }) });
+  const d = await r.json(); if (!d.ok) { toast(d.message || "Export failed to start", 5000); return; }
+  toast(`Exporting ${marks().length} marks...`, 4000); pollRender();
+};
 
 // ---------------------------------------------------------------- WebGL viewer
 const gl = view.getContext("webgl2", { antialias: false, preserveDrawingBuffer: true });
@@ -580,10 +629,17 @@ const FS = `#version 300 es
 precision highp float;
 uniform sampler2D src; uniform vec2 outSize; uniform mat3 R; uniform vec2 tanHalf; uniform float dist;
 uniform int raw; uniform vec2 rawScale;
+uniform int fish; uniform vec4 fF; uniform vec4 fB; uniform float edge;   // dual-fisheye lens model (raw LRV)
 out vec4 o; const float PI = 3.14159265358979323846;
+// one lens of the camera: equidistant fisheye, c = (centre x, centre y, radius x, radius y) in texture units
+vec3 lensSample(vec4 c, vec3 l, float lo, float hi) {
+  float t = acos(clamp(l.z, -1.0, 1.0)), ph = atan(l.y, l.x), r = t / edge;
+  vec2 uv = c.xy + vec2(cos(ph) * c.z, -sin(ph) * c.w) * r;
+  return texture(src, vec2(clamp(uv.x, lo, hi), clamp(uv.y, 0.0, 1.0))).rgb;
+}
 void main(){
   vec2 q = gl_FragCoord.xy / outSize;
-  if (raw == 1) {   // camera file shown as-is, letterboxed
+  if (raw == 1 && fish == 0) {   // camera file shown as-is, letterboxed
     vec2 uv = 0.5 + (vec2(q.x, 1.0 - q.y) - 0.5) * rawScale;
     o = (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0) ? vec4(0.0, 0.0, 0.0, 1.0) : vec4(texture(src, uv).rgb, 1.0);
     return;
@@ -594,6 +650,14 @@ void main(){
   else { float a = dot(d, d), b = -2.0 * dist * d.z, c = dist * dist - 1.0;
          float s = (-b + sqrt(max(0.0, b * b - 4.0 * a * c))) / (2.0 * a); p = vec3(s * d.x, s * d.y, -dist + s * d.z); }
   vec3 w = R * p;
+  if (fish == 1) {   // live 360 from the raw camera file: front lens looks at yaw 0, back lens at 180
+    float tf = degrees(acos(clamp(w.z, -1.0, 1.0)));
+    float wf = clamp((95.0 - tf) / 10.0, 0.0, 1.0);   // feather the seam over 85-95 degrees
+    vec3 a = wf > 0.0 ? lensSample(fF, w, 0.5, 1.0) : vec3(0.0);
+    vec3 b = wf < 1.0 ? lensSample(fB, vec3(-w.x, w.y, -w.z), 0.0, 0.5) : vec3(0.0);
+    o = vec4(mix(b, a, wf), 1.0);
+    return;
+  }
   float lon = atan(w.x, w.z), lat = atan(w.y, length(w.xz));
   o = vec4(texture(src, vec2(0.5 + lon / (2.0 * PI), 0.5 - lat / PI)).rgb, 1.0);
 }`;
@@ -601,7 +665,8 @@ function sh(type, srcTxt) { const s = gl.createShader(type); gl.shaderSource(s, 
   if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s)); return s; }
 const prog = gl.createProgram(); gl.attachShader(prog, sh(gl.VERTEX_SHADER, VS)); gl.attachShader(prog, sh(gl.FRAGMENT_SHADER, FS)); gl.linkProgram(prog);
 gl.bindVertexArray(gl.createVertexArray());
-const U = {}; for (const n of ["src", "outSize", "R", "tanHalf", "dist", "raw", "rawScale"]) U[n] = gl.getUniformLocation(prog, n);
+if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(prog));
+const U = {}; for (const n of ["src", "outSize", "R", "tanHalf", "dist", "raw", "rawScale", "fish", "fF", "fB", "edge"]) U[n] = gl.getUniformLocation(prog, n);
 const tex = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D, tex);
 gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.REPEAT); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
 gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
@@ -623,7 +688,10 @@ function drawView() {
   gl.uniform2f(U.outSize, view.width, view.height);
   gl.uniform1f(U.dist, c.distance || 0);
   gl.uniform1i(U.raw, isRaw() ? 1 : 0);
-  if (isRaw()) {  // fit the camera frame inside the viewer
+  const L = lensOf();
+  gl.uniform1i(U.fish, L ? 1 : 0);
+  if (L) { gl.uniform4fv(U.fF, L.front); gl.uniform4fv(U.fB, L.back); gl.uniform1f(U.edge, L.edge_deg * Math.PI / 180); }
+  if (isFlat()) {  // fit the camera frame inside the viewer
     const va = view.width / view.height, sa = (vid.videoWidth || 2) / (vid.videoHeight || 1);
     gl.uniform2f(U.rawScale, va > sa ? va / sa : 1, va > sa ? 1 : sa / va);
   }
@@ -667,7 +735,8 @@ view.addEventListener("dblclick", (e) => {
   const b = view.getBoundingClientRect(), nx = (e.clientX - b.left) / b.width * 2 - 1, ny = 1 - (e.clientY - b.top) / b.height * 2;
   const ll = Cam.pixelToLonLat(S.cam, outW() / outH(), nx, ny); aim({ yaw: ll.lon, pitch: ll.lat });
 });
-function aim(changes) { if (isRaw()) return; if (S.seq) stopSeq(); vid.pause(); Object.assign(S.cam, changes); S.live = true; }
+// Looking around never stops playback, so you can follow the action while it plays.
+function aim(changes) { if (isFlat()) return; if (S.seq) stopSeq(); if (curShot() && !isRaw()) vid.pause(); Object.assign(S.cam, changes); S.live = true; }
 
 // ---------------------------------------------------------------- minimap
 const mctx = mini.getContext("2d"), mframe = document.createElement("canvas");
@@ -676,9 +745,25 @@ function lonlatToMini(lon, lat) { return [(lon / 360 + 0.5) * mini.width, (0.5 -
 function drawMini() {
   const W = mini.width, H = mini.height;
   if (vid.readyState >= 2 && S.newFrame) mfctx.drawImage(vid, 0, 0, W, H);
+  mctx.fillStyle = "#000"; mctx.fillRect(0, 0, W, H);   // clear last frame's overlays even before video arrives
   mctx.drawImage(mframe, 0, 0);
-  if (isRaw()) { mctx.fillStyle = "rgba(0,0,0,.6)"; mctx.fillRect(0, H - 22, W, 22); mctx.fillStyle = "#ffb020";
+  if (isFlat()) { mctx.fillStyle = "rgba(0,0,0,.6)"; mctx.fillRect(0, H - 22, W, 22); mctx.fillStyle = "#ffb020";
     mctx.font = "bold 13px sans-serif"; mctx.textAlign = "left"; mctx.fillText("raw camera file: mark only", 8, H - 7); return; }
+  const L = lensOf();
+  if (L) {  // the camera's two lenses as recorded; dots show where you're looking and the focus points
+    const m = curMark();
+    if (m && m.points && shotSrc(m) === S.srcIdx) m.points.forEach((p) => {
+      const [u, v] = lonlatToFish(L, p.yaw, p.pitch), near = Math.abs(p.t - vid.currentTime) < 0.6;
+      mctx.strokeStyle = near ? "#58d68d" : "rgba(88,214,141,.45)"; mctx.lineWidth = 2;
+      mctx.beginPath(); mctx.arc(u * W, v * H, near ? 8 : 5, 0, 7); mctx.stroke();
+    });
+    const [u, v] = lonlatToFish(L, S.cam.yaw, S.cam.pitch);
+    mctx.strokeStyle = "#ffb020"; mctx.lineWidth = 2; mctx.beginPath(); mctx.arc(u * W, v * H, 9, 0, 7); mctx.stroke();
+    mctx.fillStyle = "#ffb020"; mctx.beginPath(); mctx.arc(u * W, v * H, 3, 0, 7); mctx.fill();
+    mctx.fillStyle = "rgba(0,0,0,.6)"; mctx.fillRect(0, H - 22, W, 22); mctx.fillStyle = "#cfd5e0";
+    mctx.font = "12px sans-serif"; mctx.textAlign = "left"; mctx.fillText("camera lenses (back | front) - click to look there", 8, H - 7);
+    return;
+  }
   mctx.strokeStyle = "rgba(255,255,255,.18)"; mctx.lineWidth = 1;
   for (let lon = -150; lon <= 150; lon += 30) { const [x] = lonlatToMini(lon, 0); mctx.beginPath(); mctx.moveTo(x, 0); mctx.lineTo(x, H); mctx.stroke(); }
   const [, y0] = lonlatToMini(0, 0); mctx.beginPath(); mctx.moveTo(0, y0); mctx.lineTo(W, y0); mctx.stroke();
@@ -714,15 +799,18 @@ function drawMini() {
   mctx.fillStyle = mctx.strokeStyle; mctx.beginPath(); mctx.arc(cx, cy, 3, 0, 7); mctx.fill();
 }
 let miniDrag = false;
+function miniLonLat(e) {
+  const b = mini.getBoundingClientRect(), u = (e.clientX - b.left) / b.width, v = (e.clientY - b.top) / b.height;
+  const L = lensOf();
+  return L ? fishToLonLat(L, u, v) : { lon: (u - 0.5) * 360, lat: (0.5 - v) * 180 };
+}
 function miniAim(e) {
-  const b = mini.getBoundingClientRect();
-  const lon = ((e.clientX - b.left) / b.width - 0.5) * 360, lat = (0.5 - (e.clientY - b.top) / b.height) * 180;
-  aim({ yaw: Cam.wrap180(lon), pitch: Math.max(-89, Math.min(89, lat)) });
+  const ll = miniLonLat(e);
+  aim({ yaw: Cam.wrap180(ll.lon), pitch: Math.max(-89, Math.min(89, ll.lat)) });
 }
 mini.addEventListener("pointerdown", (e) => {
   if (e.altKey) {  // Alt+click: pin a focus point for the mark under the playhead
-    const b = mini.getBoundingClientRect();
-    addPoint(((e.clientX - b.left) / b.width - 0.5) * 360, (0.5 - (e.clientY - b.top) / b.height) * 180);
+    const ll = miniLonLat(e); addPoint(ll.lon, ll.lat);
     return;
   }
   mini.setPointerCapture(e.pointerId); miniDrag = true; miniAim(e);
@@ -870,7 +958,11 @@ function tick() {
   drawView(); drawMini(); drawTimeline();
   S.newFrame = false;
   const c = S.cam, ki = keyAtPlayhead();
-  $("hud").innerHTML = isRaw()
+  $("hud").innerHTML = lensOf()
+    ? `<span class="live">LIVE preview from the camera file</span> &middot; drag to look around &middot; <kbd>M</kbd> mark &middot; <kbd>P</kbd> pin what to follow` +
+      `<br><span style="color:var(--dim)">not stabilized here; the export is stabilized and stitched in 8K</span>` +
+      (S.pendingMark ? ` &middot; <span style="color:#58d68d">marking from ${fmt(S.pendingMark.t)}</span>` : "")
+    : isRaw()
     ? `<span class="live">RAW camera file</span> &middot; scrub and press M to mark the good parts`
     : `yaw ${c.yaw.toFixed(1)} &nbsp;pitch ${c.pitch.toFixed(1)} &nbsp;roll ${c.roll.toFixed(1)} &nbsp;fov ${c.fov.toFixed(1)}` +
       `${c.distance > 0.005 ? " &nbsp;planet " + c.distance.toFixed(2) : ""}<br>` +
@@ -885,6 +977,10 @@ function tick() {
 
 (async () => {
   await load(false); layout(); refreshPanels(); pollRender(); tick();
+  // deep link: ?t=1383&yaw=-76&pitch=0&fov=90 opens at that moment and view
+  const q = new URLSearchParams(location.search);
+  for (const k of ["yaw", "pitch", "fov"]) if (q.has(k)) S.cam[k] = +q.get(k);
+  if (q.has("t")) { const t = +q.get("t"); if (vid.readyState >= 1) seek(t); else vid.addEventListener("loadedmetadata", () => setTimeout(() => seek(t), 0), { once: true }); }
   new ResizeObserver(layout).observe($("stage"));
 })();
 </script>
