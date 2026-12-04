@@ -9,7 +9,9 @@
 //! shaders/view.frag (the 360 view), qml/main.qml (the window).
 #![recursion_limit = "1024"] // the cpp! macro expands C++ blocks recursively
 mod bridge;
+mod imu;
 mod player;
+mod stab;
 
 use bridge::Sink;
 use qmetaobject::prelude::*;
@@ -63,6 +65,15 @@ struct Backend {
     view_text: qt_property!(QString; NOTIFY view_changed),
     view_changed: qt_signal!(),
     shader_url: qt_property!(QString; CONST),
+    trace: qt_property!(bool; CONST),
+    // stabilization
+    stab_on: qt_property!(bool; NOTIFY stab_changed),
+    stab_available: qt_property!(bool; NOTIFY stab_changed),
+    stab_text: qt_property!(QString; NOTIFY stab_changed),
+    stab_matrix: qt_property!(QVariant; NOTIFY stab_frame), // a QMatrix4x4
+    stab_changed: qt_signal!(),
+    stab_frame: qt_signal!(),
+    toggle_stab: qt_method!(fn(&mut self)),
     // self-test: open, seek, screenshot, play a few seconds, screenshot, quit (--selftest OUT.png)
     selftest_state: qt_property!(i32; NOTIFY selftest_changed), // 0 off/waiting, 1 grab still, 2 playing, 3 grab playing, 4 quit
     selftest_file: qt_property!(QString; NOTIFY selftest_changed),
@@ -87,6 +98,12 @@ struct Backend {
     start_file: Option<String>,
     selftest: Option<SelfTest>,
     last_fps: f64,
+    last_stab: Option<[f32; 9]>,
+}
+
+fn mat4(m: Option<[f32; 9]>) -> QVariant {
+    let m = m.unwrap_or([1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]);
+    bridge::matrix4x4(&[m[0], m[1], m[2], 0.0, m[3], m[4], m[5], 0.0, m[6], m[7], m[8], 0.0, 0.0, 0.0, 0.0, 1.0])
 }
 
 struct SelfTest {
@@ -184,7 +201,28 @@ impl Backend {
             self.position_changed();
             return;
         }
+        if let Some(st) = r.stab_status {
+            // a status-only report: leave the playhead alone
+            self.stab_available = st.starts_with("Stabilized");
+            self.stab_text = st.into();
+            self.stab_changed();
+            return;
+        }
+        if r.stab.is_some() {
+            if std::env::var_os("REFRAMER_TRACE").is_some() {
+                eprintln!("trace stab at {:.3}: {:?} (on={})", r.position, r.stab.map(|m| m.map(|v| (v * 1000.0).round() / 1000.0)), self.stab_on);
+            }
+            self.last_stab = r.stab;
+            self.stab_matrix = mat4(if self.stab_on { r.stab } else { None });
+            self.stab_frame();
+        }
         if let Some(i) = r.info {
+            self.last_stab = None;
+            self.stab_available = false;
+            self.stab_text = "Reading the camera's motion data...".into();
+            self.stab_matrix = mat4(None);
+            self.stab_changed();
+            self.stab_frame();
             let name = std::path::Path::new(&i.file).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
             self.file_name = name.into();
             self.duration = i.duration;
@@ -225,12 +263,19 @@ impl Backend {
         }
         self.time_text = format!("{} / {}", fmt_time(r.position), fmt_time(self.duration)).into();
         self.status = if r.playing && r.shown_fps > 0.0 {
-            format!("Playing · {:.0} fps · preview is not stabilized yet", r.shown_fps)
+            format!("Playing · {:.0} fps", r.shown_fps)
         } else {
             "Paused · drag to look around, wheel to zoom".to_string()
         }
         .into();
         self.position_changed();
+    }
+
+    fn toggle_stab(&mut self) {
+        self.stab_on = !self.stab_on;
+        self.stab_matrix = mat4(if self.stab_on { self.last_stab } else { None });
+        self.stab_changed();
+        self.stab_frame();
     }
 
     fn send(&self, c: player::Cmd) {
@@ -285,12 +330,33 @@ fn shader_url() -> String {
 }
 
 fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if let Some(i) = args.iter().position(|a| a == "--imu-scan") {
+        let v: Vec<f64> = args[i + 1..].iter().take(3).filter_map(|x| x.parse().ok()).collect();
+        imu::print_scan(&args[0], v[0], v[1], v.get(2).copied().unwrap_or(1.0));
+        return;
+    }
+    if let Some(i) = args.iter().position(|a| a == "--imu-csv") {
+        let v: Vec<f64> = args[i + 2..].iter().take(2).filter_map(|x| x.parse().ok()).collect();
+        imu::write_csv(&args[0], &args[i + 1], v[0], v[1]);
+        return;
+    }
+    if let Some(i) = args.iter().position(|a| a == "--stab-csv") {
+        let v: Vec<f64> = args[i + 2..].iter().take(3).filter_map(|x| x.parse().ok()).collect();
+        stab::write_csv(&args[0], &args[i + 1], v[0], v[1], v[2]);
+        return;
+    }
+    if args.iter().any(|a| a == "--imu") {
+        if let Some(f) = args.first() {
+            imu::print_summary(f);
+        }
+        return;
+    }
     ffmpeg_next::init().expect("FFmpeg failed to initialise");
     std::env::set_var("QT_QUICK_CONTROLS_STYLE", "Material");
     let mut b = Backend::default();
     b.shader_url = shader_url().into();
     // reframer [FILE] [--t S] [--yaw Y] [--pitch P] [--fov F] [--selftest OUT.png] [--play SECONDS]
-    let args: Vec<String> = std::env::args().skip(1).collect();
     let opt = |name: &str| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).cloned();
     let num = |name: &str| opt(name).and_then(|v| v.parse::<f64>().ok());
     b.start_file = args.first().filter(|a| !a.starts_with("--")).cloned();
@@ -307,6 +373,9 @@ fn main() {
     b.time_text = "00:00.00 / 00:00.00".into();
     b.status = "Open a recording (.insv or .lrv)".into();
     b.fov = fov_arg.unwrap_or(100.0);
+    b.stab_on = !args.iter().any(|a| a == "--no-stab");
+    b.trace = std::env::var_os("REFRAMER_TRACE").is_some();
+    b.stab_matrix = mat4(None);
     let backend = QObjectBox::new(b);
     backend.pinned().borrow_mut().view_moved();
     let mut engine = QmlEngine::new();

@@ -13,6 +13,7 @@ cpp! {{
     #include <QtMultimedia/QVideoFrameFormat>
     #include <QtQuick/QQuickWindow>
     #include <QtGui/QImage>
+    #include <QtGui/QMatrix4x4>
     #include <cstring>
 }}
 
@@ -23,6 +24,15 @@ pub fn grab_window(win: &QVariant, path: &str) -> bool {
         auto w = qobject_cast<QQuickWindow*>(win->value<QObject*>());
         if (!w) return false;
         return w->grabWindow().save(path);
+    })
+}
+
+/// A 4x4 matrix (row-major values) as a QVariant holding a QMatrix4x4, which QML binds straight
+/// to a `matrix4x4` property (and from there to a shader's mat4 uniform).
+pub fn matrix4x4(v: &[f32; 16]) -> QVariant {
+    let p = v.as_ptr();
+    cpp!(unsafe [p as "const float*"] -> QVariant as "QVariant" {
+        return QVariant::fromValue(QMatrix4x4(p));   // QMatrix4x4(const float*) takes row-major values
     })
 }
 

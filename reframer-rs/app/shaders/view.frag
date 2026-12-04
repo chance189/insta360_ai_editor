@@ -17,6 +17,7 @@ layout(std140, binding = 0) uniform buf {
     float sideBySide; // 1: one texture with both lenses (LRV), 0: one texture per lens (.insv)
     vec4 lensFront;   // circle centre x, y and radius x, y in that lens's texture coordinates
     vec4 lensBack;
+    mat4 stab;        // stabilized view -> lens frame, per video frame (identity when off)
 };
 layout(binding = 1) uniform sampler2D front;
 layout(binding = 2) uniform sampler2D back;
@@ -43,7 +44,8 @@ vec3 lensSample(sampler2D tex, vec4 c, vec3 l, float lo, float hi) {
 void main() {
     float th = tan(radians(fov) * 0.5);
     vec2 n = vec2(qt_TexCoord0.x * 2.0 - 1.0, 1.0 - qt_TexCoord0.y * 2.0);
-    vec3 w = rotation(yaw, pitch, roll) * normalize(vec3(n.x * th, n.y * th / aspect, 1.0));
+    // where you're looking in the stabilized world, then into the lens frame for this video frame
+    vec3 w = mat3(stab) * (rotation(yaw, pitch, roll) * normalize(vec3(n.x * th, n.y * th / aspect, 1.0)));
     // front lens looks at yaw 0, back lens at 180; feather the seam over 85-95 degrees off-axis
     float tf = degrees(acos(clamp(w.z, -1.0, 1.0)));
     float wf = clamp((95.0 - tf) / 10.0, 0.0, 1.0);

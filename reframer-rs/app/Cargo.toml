@@ -9,6 +9,9 @@ build = "build.rs"
 qmetaobject = { version = "0.2.10", default-features = false, features = ["log"] }
 qttypes = { version = "0.2.12", default-features = false, features = ["required", "qtquick", "qtquickcontrols2", "qtmultimedia"] }
 cpp = "0.5.11"
+# Gyroflow's camera metadata reader (gyro, accelerometer, lens data); same commit Gyroflow pins
+telemetry-parser = { git = "https://github.com/AdrianEddy/telemetry-parser.git", rev = "0c14d5e" }
+nalgebra = "0.33"
 ffmpeg-next = { version = "9.1.0", default-features = false, features = ["codec", "format"] }
 
 [build-dependencies]

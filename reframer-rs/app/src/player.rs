@@ -6,6 +6,7 @@
 //! cross to the CPU. Frames of the two lenses are paired by frame number and presented together
 //! on the playback clock.
 use crate::bridge::Sink;
+use crate::{imu, stab};
 use ffmpeg_next as ff;
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
@@ -40,6 +41,10 @@ pub struct Report {
     pub playing: bool,
     pub shown_fps: f64,
     pub error: Option<String>,
+    /// stabilized view -> lens, row-major, for the frame just shown
+    pub stab: Option<[f32; 9]>,
+    /// set once after opening: what stabilization is available
+    pub stab_status: Option<String>,
 }
 
 /// Longest side we decode to while previewing; NVDEC scales for free, the CPU copy and GPU upload
@@ -131,6 +136,29 @@ fn run_inner(path: &str, sinks: &[Sink], rx: &Receiver<Cmd>, report: &impl Fn(Re
     };
     report(Report { info: Some(info.clone()), ..Default::default() });
 
+    // camera motion -> stabilization (about a second for a 30 min recording)
+    let t_stab = Instant::now();
+    let stabilizer = match imu::load(path) {
+        Ok(m) => match stab::calibration_for(&m.camera) {
+            Some(cal) => stab::Stabilizer::build(&m, &cal).map(|s| (s, m.camera.clone())),
+            None => {
+                report(Report { stab_status: Some(format!("no stabilization calibration for {} yet", m.camera)), ..Default::default() });
+                None
+            }
+        },
+        Err(e) => {
+            report(Report { stab_status: Some(format!("no stabilization: {e}")), ..Default::default() });
+            None
+        }
+    };
+    if let Some((_, cam)) = &stabilizer {
+        report(Report {
+            stab_status: Some(format!("Stabilized from the {cam}'s gyro ({:.1} s to prepare)", t_stab.elapsed().as_secs_f64())),
+            ..Default::default()
+        });
+    }
+    let stab_at = |t: f64| stabilizer.as_ref().map(|(s, _)| s.matrix(t));
+
     let n = lenses.len();
     let key = |pts: f64| (pts * fps).round() as i64;
     let mut pending: BTreeMap<i64, Vec<Option<ff::frame::Video>>> = BTreeMap::new();
@@ -220,7 +248,7 @@ fn run_inner(path: &str, sinks: &[Sink], rx: &Receiver<Cmd>, report: &impl Fn(Re
                 pos = p;
                 seek_to = None;
                 origin = (Instant::now(), pos);
-                report(Report { position: pos, playing, shown_fps, ..Default::default() });
+                report(Report { position: pos, playing, shown_fps, stab: stab_at(pos), ..Default::default() });
             } else if eof {
                 seek_to = None; // target past the end
             }
@@ -241,6 +269,9 @@ fn run_inner(path: &str, sinks: &[Sink], rx: &Receiver<Cmd>, report: &impl Fn(Re
                         present(sinks, &frames);
                         pos = p;
                         shown += 1;
+                        // the view correction must change with every frame, not at the report rate
+                        report(Report { position: pos, playing, shown_fps, stab: stab_at(pos), ..Default::default() });
+                        last_report = Instant::now();
                     } else {
                         match rx.recv_timeout(due - now) {
                             Ok(Cmd::Quit) => return Ok(()),

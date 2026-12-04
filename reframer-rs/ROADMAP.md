@@ -1,0 +1,43 @@
+# Reframer (Rust) roadmap
+
+Order agreed with Chance on 2026-12-04. Each step is checked on real footage before the next.
+
+1. **Player** (done): live 360 view of the 8K `.insv` at 30 fps, GPU decode, Qt Quick UI.
+2. **Stabilization** (done): the camera's ~1 kHz gyro/accelerometer (Gyroflow's
+   `telemetry-parser`), Mahony-style integration with a gentle gravity pull (level horizon, no
+   drift), heading follows the direction of travel smoothed over ~0.8 s, one matrix per frame
+   into the shader. 0.3 s to prepare a 30 min recording; playback stays at 30 fps.
+   X6 calibration was measured, not guessed: the axis mapping (right=-Y, up=+X, forward=-Z) and
+   the 37 ms gyro lead won a search over all 96 mappings and a range of offsets on two clips,
+   scored by how still distant scenery stays. Other cameras need the same measurement
+   (`--imu`, `--imu-csv`, `--stab-csv` diagnostics). Later: Insta360's factory lens calibration
+   (also in the file) instead of the fitted lens model, for cleaner seams.
+3. **Highlights**: an opt-in "Find highlights" pass over the fast LRV that timestamps scenery
+   hallmarks (bridges, water, viewpoints, anything visually distinctive), shown on the timeline
+   so you don't scrub 30 minutes to find them.
+4. **People, faces and animals as events**: the same pass detects and tracks people and animals.
+   Faces of the regulars (Chance, his dad) are enrolled once and ignored, since they're in every
+   frame; everyone and everything else becomes an event you can mark in one click.
+5. **Sound**: audio playback in sync with the picture.
+6. **Export**: marks, events and angles to 4K clips for Resolve (port of `rf export`: SDK stitch of
+   marked ranges, AI angles, GPU render, NVENC).
+
+Marks will grow to carry events (kind, track id, time range, where in the 360).
+
+## Detection: speed and models (to decide in steps 3-4)
+
+- Runs on the LRV (2048x1024, small), sampling a few frames per second, not every frame; the
+  scan is opt-in (a button) and its results are cached next to the project.
+- Models run through ONNX Runtime (the `ort` crate) on the GPU (CUDA/TensorRT, DirectML fallback).
+  Weights are third-party downloads, fetched on first use or by the user, never committed.
+- Licences matter because the tool is open source (GPL-3):
+  - Person/animal detection: Apache-2.0 detectors such as RT-DETR / D-FINE / RF-DETR are
+    preferred. Ultralytics YOLO models are AGPL-3.0 (compatible with GPL-3, but it would make the
+    whole app AGPL); decide deliberately.
+  - Open-vocabulary "hallmarks" (bridges etc.): Grounding DINO / OWLv2 style text-prompted
+    detection, or CLIP/SigLIP image embeddings to find visually distinctive moments.
+  - Face recognition to skip known people: OpenCV zoo YuNet + SFace (Apache-2.0). InsightFace
+    ArcFace weights are stronger but non-commercial only.
+  - Tracking: ByteTrack / BoT-SORT style association (MIT), so one person is one event, not
+    one detection per frame.
+- Check the current state of the art when we get there; these are starting points.

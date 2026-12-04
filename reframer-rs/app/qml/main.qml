@@ -91,6 +91,12 @@ ApplicationWindow {
                     color: "#c9ced8"
                     lineHeight: 1.25
                 }
+                Label {
+                    text: backend.stab_text
+                    wrapMode: Text.Wrap
+                    Layout.fillWidth: true
+                    color: backend.stab_available ? "#7fd99a" : win.dim
+                }
                 Item { Layout.preferredHeight: 16 }
                 Label { text: "MARKS"; color: win.dim; font.pixelSize: 11; font.weight: Font.DemiBold; font.letterSpacing: 1 }
                 Label {
@@ -137,6 +143,8 @@ ApplicationWindow {
                     property real edge: backend.edge
                     property real sideBySide: backend.side_by_side
                     property vector4d lensFront: Qt.vector4d(backend.lens_front[0], backend.lens_front[1], backend.lens_front[2], backend.lens_front[3])
+                    property matrix4x4 stab: backend.stab_matrix
+                    onStabChanged: if (backend.selftest_state > 0 || backend.trace) backend.log("shader stab row0 = " + stab.m11.toFixed(3) + " " + stab.m12.toFixed(3) + " " + stab.m13.toFixed(3) + " | row1 = " + stab.m21.toFixed(3) + " " + stab.m22.toFixed(3) + " " + stab.m23.toFixed(3))
                     property vector4d lensBack: Qt.vector4d(backend.lens_back[0], backend.lens_back[1], backend.lens_back[2], backend.lens_back[3])
                     fragmentShader: backend.shader_url
 
@@ -202,6 +210,14 @@ ApplicationWindow {
                         onMoved: backend.seek(value)
                     }
                     Binding { target: scrub; property: "value"; value: backend.position; when: !scrub.pressed }
+                    Button {
+                        text: "Stabilize"
+                        checkable: true
+                        checked: backend.stab_on
+                        enabled: backend.stab_available
+                        implicitWidth: 112; implicitHeight: win.btnH
+                        onClicked: backend.toggle_stab()
+                    }
                     Button { text: "Level"; implicitWidth: 80; implicitHeight: win.btnH; onClicked: backend.level() }
                 }
             }
