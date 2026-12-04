@@ -23,7 +23,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 pub const DETECTOR: &str = "Roboflow/rf-detr-small@3bdc465063270f99769da5a1b4c00c68bd2d439d";
-const VERSION: u32 = 6;
+const VERSION: u32 = 10;
 const SAMPLE_FPS: f64 = 1.0;
 const DET_FOV: f64 = 80.0;
 const DET_YAWS: [f64; 6] = [0.0, 60.0, 120.0, 180.0, 240.0, 300.0];
@@ -85,6 +85,7 @@ pub fn load_cached(lrv: &Path) -> Option<Vec<Event>> {
 fn people_fingerprint() -> String {
     let mut h = Sha256::new();
     h.update(b"enrol-2"); // how faces are picked from the photos
+    h.update(pet_name().as_bytes());
     for (name, files) in people_photos() {
         h.update(name.as_bytes());
         for f in files {
@@ -95,16 +96,11 @@ fn people_fingerprint() -> String {
     h.finalize().iter().take(8).map(|b| format!("{b:02x}")).collect()
 }
 
-/// people/<name>/*.jpg|png
+/// people/<name>/*.jpg|png|heic, plus faces learned from footage in people/.learned/<name>/.
 fn people_photos() -> Vec<(String, Vec<PathBuf>)> {
     let Some(dir) = people_dir() else { return vec![] };
-    let mut out = Vec::new();
-    let Ok(rd) = std::fs::read_dir(&dir) else { return out };
-    let mut subs: Vec<PathBuf> = rd.filter_map(|e| e.ok()).map(|e| e.path()).filter(|p| p.is_dir()).collect();
-    subs.sort();
-    for sub in subs {
-        let name = sub.file_name().unwrap().to_string_lossy().to_string();
-        let mut files: Vec<PathBuf> = std::fs::read_dir(&sub)
+    let list = |d: &Path| -> Vec<PathBuf> {
+        let mut files: Vec<PathBuf> = std::fs::read_dir(d)
             .map(|rd| rd.filter_map(|e| e.ok()).map(|e| e.path()).collect())
             .unwrap_or_default();
         files.retain(|p| {
@@ -112,11 +108,32 @@ fn people_photos() -> Vec<(String, Vec<PathBuf>)> {
             matches!(e.as_str(), "jpg" | "jpeg" | "png" | "heic" | "heif")
         });
         files.sort();
-        if !files.is_empty() {
-            out.push((name, files));
+        files
+    };
+    let mut out = Vec::new();
+    let Ok(rd) = std::fs::read_dir(&dir) else { return out };
+    let mut subs: Vec<PathBuf> = rd.filter_map(|e| e.ok()).map(|e| e.path())
+        .filter(|p| p.is_dir() && !p.file_name().unwrap().to_string_lossy().starts_with('.')).collect();
+    subs.sort();
+    for sub in subs {
+        let name = sub.file_name().unwrap().to_string_lossy().to_string();
+        let mut files = list(&sub);
+        if files.is_empty() {
+            continue; // learned faces only count for someone with photos of their own
         }
+        files.extend(list(&dir.join(".learned").join(&name)));
+        out.push((name, files));
     }
     out
+}
+
+/// The pet's name, from people/pets.txt (first line). The pet riding along and dogs that look
+/// like it get this name.
+fn pet_name() -> String {
+    people_dir()
+        .and_then(|d| std::fs::read_to_string(d.join("pets.txt")).ok())
+        .and_then(|t| t.lines().map(str::trim).find(|l| !l.is_empty() && !l.starts_with('#')).map(String::from))
+        .unwrap_or_else(|| "Pet".into())
 }
 
 // ------------------------------------------------------------------ frames and views
@@ -581,6 +598,9 @@ struct Track {
     names: HashMap<String, usize>,          // face votes from the LRV; "" = a face nobody enrolled matches
     heads: Vec<Head>,                       // where the head views pointed, for the full-quality check
     full: HashMap<String, usize>,           // face votes from the full-quality .insv
+    looks: Vec<Vec<f32>>,                   // appearance signatures (SigLIP) of the bigger sightings
+    look: Option<String>,                   // a regular recognised by appearance
+    thumb: Option<(f64, Vec<u8>)>,          // diagnostic: the biggest sighting's crop
 }
 
 #[derive(Clone, Copy)]
@@ -609,6 +629,8 @@ struct Obs {
     score: f32,
     name: Option<String>, // Some("") unknown face, Some(name) known face, None no face
     head: Option<Head>,
+    look: Option<Vec<f32>>,
+    crop: Option<Vec<u8>>,
 }
 
 fn link(tracks: &mut Vec<Track>, obs: Vec<Obs>) {
@@ -635,7 +657,7 @@ fn link(tracks: &mut Vec<Track>, obs: Vec<Obs>) {
         let i = match best {
             Some((i, _)) => i,
             None => {
-                tracks.push(Track { kind: o.kind, labels: HashMap::new(), pts: vec![], names: HashMap::new(), heads: vec![], full: HashMap::new() });
+                tracks.push(Track { kind: o.kind, labels: HashMap::new(), pts: vec![], names: HashMap::new(), heads: vec![], full: HashMap::new(), looks: vec![], look: None, thumb: None });
                 used.push(false);
                 tracks.len() - 1
             }
@@ -648,6 +670,14 @@ fn link(tracks: &mut Vec<Track>, obs: Vec<Obs>) {
         }
         if let Some(h) = o.head {
             tr.heads.push(h);
+        }
+        if let Some(l) = o.look {
+            tr.looks.push(l);
+        }
+        if let Some(c) = o.crop {
+            if tr.thumb.as_ref().map(|t| o.size > t.0).unwrap_or(true) {
+                tr.thumb = Some((o.size, c));
+            }
         }
         tr.pts.push((o.t, o.at, o.size, o.score));
     }
@@ -672,8 +702,139 @@ fn pet_spot(tracks: &[Track]) -> Option<(f64, f64)> {
     (n * 5 >= pts.len()).then_some((cx as f64 * 15.0, cy as f64 * 10.0))
 }
 
-fn to_events(tracks: Vec<Track>) -> Vec<Event> {
-    let pet = pet_spot(&tracks);
+/// A regular when a third of the faces seen are confident matches to an enrolled person. Checked on
+/// footage: the rest of a regular's faces are the same person at hard angles (from below, profile,
+/// sunglasses) scoring just under the threshold, while a stranger rarely makes even one confident
+/// match. Full-quality checks from the .insv decide when there are any, the LRV otherwise.
+fn face_name(t: &Track) -> Option<String> {
+    let faces_seen: usize = t.names.values().sum();
+    let faces_full: usize = t.full.values().sum();
+    let votes = if faces_full > 0 { &t.full } else { &t.names };
+    let total = if faces_full > 0 { faces_full } else { faces_seen };
+    votes.iter().filter(|(n, _)| !n.is_empty()).max_by_key(|(_, c)| **c)
+        .filter(|(_, c)| **c * 3 >= total && **c >= 1).map(|(n, _)| n.clone())
+}
+
+/// The pet riding along: most of the track sits at the pet's spot.
+fn riding(t: &Track, spot: Option<(f64, f64)>) -> bool {
+    t.kind == "animal"
+        && spot.map(|ps| t.pts.iter().filter(|p| ang_dist(p.1, ps) < 25.0).count() * 10 >= t.pts.len() * 6).unwrap_or(false)
+}
+
+/// Whoever pushes the stroller: a person seen mostly right behind the pet riding along. Always a
+/// regular, but the pet hides them, so their look can't say which one.
+fn pushing(t: &Track, spot: Option<(f64, f64)>) -> bool {
+    t.kind == "person"
+        && spot.map(|ps| t.pts.iter().filter(|p| ang_dist(p.1, ps) < 40.0).count() * 2 >= t.pts.len()).unwrap_or(false)
+}
+
+fn unit(v: &[f32]) -> Vec<f32> {
+    let n = v.iter().map(|x| x * x).sum::<f32>().sqrt().max(1e-9);
+    v.iter().map(|x| x / n).collect()
+}
+
+fn mean_look(t: &Track) -> Option<Vec<f32>> {
+    let first = t.looks.first()?;
+    let mut m = vec![0f32; first.len()];
+    for l in &t.looks {
+        m.iter_mut().zip(l).for_each(|(a, b)| *a += b);
+    }
+    Some(unit(&m))
+}
+
+/// Regulars recognised by how they look on the day (clothes, build, colouring), learned from the
+/// tracks their faces confirmed. The pet: dogs that look like the one riding along. A track can't
+/// be someone who is somewhere else at the same moment.
+fn identify_by_look(tracks: &mut [Track], pet: &str, debug: Option<&Path>) {
+    let spot = pet_spot(tracks);
+    let means: Vec<Option<Vec<f32>>> = tracks.iter().map(mean_look).collect();
+    // references: tracks whose face (or riding spot) says who they are; not the stroller pusher,
+    // whose crops are mostly the pet and the stroller
+    let mut name: Vec<Option<String>> = tracks.iter().map(|t| {
+        if t.kind == "person" && !pushing(t, spot) { face_name(t) } else if riding(t, spot) { Some(pet.to_string()) } else { None }
+    }).collect();
+    let fixed: Vec<bool> = name.iter().map(|n| n.is_some()).collect();
+    let candidate = |t: &Track| {
+        (t.kind == "person" && !pushing(t, spot)) || (t.kind == "animal" && t.labels.keys().any(|l| DOGLIKE.contains(&l.as_str())))
+    };
+    let busy = |a: &Track, b: &Track| -> bool {
+        a.pts.iter().any(|p| b.pts.iter().any(|q| (p.0 - q.0).abs() < 0.6 && ang_dist(p.1, q.1) > 30.0))
+    };
+    let mut scores: Vec<(f32, f32)> = vec![(0.0, 0.0); tracks.len()];
+    // Grow the references: confident matches become references too, so Zulu walking is compared
+    // with Zulu walking and not just with Zulu in the stroller.
+    for _round in 0..4 {
+        let mut changed = false;
+        for i in 0..tracks.len() {
+            if fixed[i] || !candidate(&tracks[i]) {
+                continue;
+            }
+            let Some(m) = &means[i] else { continue };
+            let mut per: Vec<(String, f32)> = Vec::new();
+            for j in 0..tracks.len() {
+                let (Some(n), Some(pm)) = (&name[j], &means[j]) else { continue };
+                // people: only tracks their face confirmed (growing drifted onto strangers);
+                // the pet: grown from confident matches too, so Zulu walking meets Zulu walking
+                if j == i || tracks[j].kind != tracks[i].kind || tracks[i].kind == "person" && !fixed[j] {
+                    continue;
+                }
+                // nobody is in two places at once (a dog seen while the pet rides in the stroller)
+                if busy(&tracks[i], &tracks[j]) {
+                    if tracks[i].kind == "animal" {
+                        per.retain(|p| &p.0 != n);
+                        per.push((n.clone(), -1.0));
+                    }
+                    continue;
+                }
+                let s = m.iter().zip(pm).map(|(a, b)| a * b).sum::<f32>();
+                match per.iter_mut().find(|p| &p.0 == n) {
+                    Some(p) if p.1 >= 0.0 || tracks[i].kind == "person" => p.1 = p.1.max(s),
+                    Some(_) => {}
+                    None => per.push((n.clone(), s)),
+                }
+            }
+            per.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
+            let (best, s) = per.first().cloned().unwrap_or_default();
+            let second = per.get(1).map(|p| p.1).unwrap_or(0.0);
+            let same = if tracks[i].kind == "person" { LOOK_SAME_PERSON } else { LOOK_SAME_PET };
+            let n = if s >= same && s - second >= LOOK_MARGIN {
+            Some(best)
+        } else if s >= same && tracks[i].kind == "person" && per.len() > 1 {
+            // looks like a regular, but which one isn't clear
+            Some(format!("{} or {}", per[0].0, per[1].0))
+        } else {
+            None
+        };
+            scores[i] = (s, s - second);
+            if n != name[i] {
+                name[i] = n;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    for i in 0..tracks.len() {
+        if fixed[i] || !candidate(&tracks[i]) || means[i].is_none() {
+            continue;
+        }
+        if let Some(dir) = debug {
+            let t = &tracks[i];
+            if let Some((_, rgb)) = &t.thumb {
+                let tag = name[i].clone().unwrap_or_else(|| "unknown".into());
+                let (s, margin) = scores[i];
+                let _ = image::RgbImage::from_raw(LOOK_S as u32, LOOK_S as u32, rgb.clone()).map(|im| {
+                    im.save(dir.join(format!("{}_t{:06.1}_track{i:03}_{tag}_s{s:.3}_m{margin:.3}_n{}.jpg", t.kind, t.pts[0].0, t.looks.len())))
+                });
+            }
+        }
+        tracks[i].look = name[i].clone();
+    }
+}
+
+fn to_events(tracks: Vec<Track>, pet: &str) -> Vec<Event> {
+    let spot = pet_spot(&tracks);
     let mut ev: Vec<Event> = tracks
         .into_iter()
         .filter(|t| t.pts.len() >= 2)
@@ -681,29 +842,23 @@ fn to_events(tracks: Vec<Track>) -> Vec<Event> {
             let best = t.pts.iter().max_by(|a, b| a.3.partial_cmp(&b.3).unwrap()).unwrap();
             let faces_seen: usize = t.names.values().sum();
             let faces_full: usize = t.full.values().sum();
-            // A regular when a third of the faces seen are confident matches (>= 0.363) to an enrolled
-            // person. Checked on footage: the rest of a regular's faces are the same person at hard
-            // angles (from below, profile, sunglasses) scoring just under the threshold, while a
-            // stranger rarely makes even one confident match. Full-quality checks from the .insv
-            // decide when there are any, the LRV otherwise.
-            let votes = if faces_full > 0 { &t.full } else { &t.names };
-            let total = if faces_full > 0 { faces_full } else { faces_seen };
-            let known = votes.iter().filter(|(n, _)| !n.is_empty()).max_by_key(|(_, c)| **c)
-                .filter(|(_, c)| **c * 3 >= total && **c >= 1).map(|(n, _)| n.clone());
-            // the pet riding along: most of the track sits at the pet's spot
-            let riding = t.kind == "animal"
-                && pet.map(|ps| t.pts.iter().filter(|p| ang_dist(p.1, ps) < 25.0).count() * 10 >= t.pts.len() * 6).unwrap_or(false);
+            let riding = riding(&t, spot);
+            let pusher = pushing(&t, spot);
+            let known = if t.kind == "person" {
+                face_name(&t).or(t.look.clone()).or(pusher.then(|| "Pushing the stroller".to_string()))
+            } else if riding { Some(pet.to_string()) } else { t.look.clone() };
             let label = match (t.kind, &known) {
                 ("person", Some(n)) => n.clone(),
                 ("person", None) => "Person".to_string(),
-                _ if riding => "Pet (riding along)".to_string(),
+                _ if riding => format!("{pet} (riding along)"),
+                (_, Some(n)) => n.clone(),
                 _ => {
                     let l = t.labels.iter().max_by_key(|(_, c)| **c).map(|(l, _)| l.clone()).unwrap_or_default();
                     let mut c = l.chars();
                     c.next().map(|f| f.to_uppercase().collect::<String>() + c.as_str()).unwrap_or(l)
                 }
             };
-            let known = known.is_some() || riding;
+            let known = known.is_some();
             Event {
                 start: (t.pts[0].0 - 0.5).max(0.0),
                 end: t.pts.last().unwrap().0 + 0.5,
@@ -733,6 +888,10 @@ pub fn scan(lrv: &Path, progress: &dyn Fn(f64, String), cancel: &AtomicBool) -> 
     let mut det = Detector::load(&tools.join("models/rf-detr-small"))?;
     let mut faces = Faces::load(&tools)?;
     let known = enrolled(&mut faces, progress)?;
+    let sig_dir = tools.join("models").join("siglip2-base-patch16-224");
+    crate::highlights::verify_models(&sig_dir)?;
+    let mut looks = session(&sig_dir.join("vision_model.onnx"), true)?;
+    let debug_looks = std::env::var_os("REFRAMER_DEBUG_LOOKS").map(PathBuf::from);
     let det_size = det.pre.width;
 
     // decode thread: every frame through NVDEC (or software), one per second handed over
@@ -820,7 +979,7 @@ pub fn scan(lrv: &Path, progress: &dyn Fn(f64, String), cancel: &AtomicBool) -> 
                 let size = (d.y1 - d.y0) / view.size as f64 * view.fov;
                 let at = lonlat(centre);
                 // the same subject seen by two overlapping views: keep the stronger detection
-                let fresh = Obs { kind: d.kind, label: d.label.clone(), t, at, size, score: d.score, name: None, head: None };
+                let fresh = Obs { kind: d.kind, label: d.label.clone(), t, at, size, score: d.score, name: None, head: None, look: None, crop: None };
                 let oi = match obs.iter().position(|o| o.kind == d.kind && ang_dist(o.at, at) < 0.5 * o.size.max(size)) {
                     Some(i) if d.score <= obs[i].score => continue,
                     Some(i) => {
@@ -886,6 +1045,33 @@ pub fn scan(lrv: &Path, progress: &dyn Fn(f64, String), cancel: &AtomicBool) -> 
                 }
             }
         }
+        // appearance: a crop of every sighting big enough to show clothes and build
+        let mut obs = obs;
+        let idx: Vec<usize> = (0..obs.len()).filter(|&i| obs[i].size >= if obs[i].kind == "animal" { LOOK_MIN_DEG_ANIMAL } else { LOOK_MIN_DEG }).collect();
+        if !idx.is_empty() {
+            let mut batch = Vec::with_capacity(idx.len() * 3 * LOOK_S * LOOK_S);
+            let mut crops = Vec::new();
+            for &i in &idx {
+                let o = &obs[i];
+                let v = View::new(o.at.0, o.at.1, (o.size * 1.15).min(120.0), LOOK_S);
+                let rgb = v.render(&frame, None);
+                for c in 0..3 {
+                    batch.extend(rgb.chunks(3).map(|p| p[c] as f32 / 127.5 - 1.0));
+                }
+                crops.push(rgb);
+            }
+            let n = idx.len();
+            let tns = Tensor::from_array((vec![n as i64, 3, LOOK_S as i64, LOOK_S as i64], batch)).map_err(|e| e.to_string())?;
+            let out = looks.run(ort::inputs!["pixel_values" => tns]).map_err(|e| e.to_string())?;
+            let (_, data) = out["pooler_output"].try_extract_tensor::<f32>().map_err(|e| e.to_string())?;
+            let d = data.len() / n;
+            for (k, (&i, crop)) in idx.iter().zip(crops).enumerate() {
+                obs[i].look = Some(unit(&data[k * d..(k + 1) * d]));
+                if debug_looks.is_some() {
+                    obs[i].crop = Some(crop);
+                }
+            }
+        }
         link(&mut tracks, obs);
         if last_progress.elapsed().as_millis() > 400 {
             let rate = t / t0.elapsed().as_secs_f64().max(0.1);
@@ -900,7 +1086,9 @@ pub fn scan(lrv: &Path, progress: &dyn Fn(f64, String), cancel: &AtomicBool) -> 
             full_checked = full_quality_faces(&insv, &mut tracks, &mut faces, &known, progress, cancel)?;
         }
     }
-    let events = to_events(tracks);
+    let pet = pet_name();
+    identify_by_look(&mut tracks, &pet, debug_looks.as_deref());
+    let events = to_events(tracks, &pet);
     let cache = Cache { version: VERSION, detector: DETECTOR.into(), people: people_fingerprint(), events: events.clone() };
     let p = cache_path(lrv);
     let _ = std::fs::create_dir_all(p.parent().unwrap());
@@ -919,6 +1107,18 @@ const INSV_FRONT: [f64; 4] = [0.4998, 0.4992, 0.5287, 0.5287];
 const INSV_BACK: [f64; 4] = [0.4991, 0.4995, 0.5291, 0.5291];
 const FULL_CHECKS_PER_TRACK: usize = 5;
 const CLEAR_MARGIN: f32 = 0.05;
+/// Faces from footage good enough to learn from: a clear match to the photos.
+const LEARN_SCORE: f32 = 0.45;
+const LEARN_MARGIN: f32 = 0.10;
+const LEARN_PER_RECORDING: usize = 8;
+/// Appearance: sightings at least this tall (degrees) get a signature; SigLIP's input size.
+const LOOK_MIN_DEG: f64 = 8.0;
+const LOOK_MIN_DEG_ANIMAL: f64 = 4.0;
+const LOOK_S: usize = 224;
+/// Similarity of a track's average look to a regular's (calibrated on the demo footage).
+const LOOK_SAME_PERSON: f32 = 0.94;
+const LOOK_SAME_PET: f32 = 0.88;
+const LOOK_MARGIN: f32 = 0.02;
 
 /// LRV_20261126_154928_01_020.lrv -> VID_20261126_154928_00_020.insv next to it.
 fn insv_for(lrv: &Path) -> Option<PathBuf> {
@@ -1038,7 +1238,7 @@ fn full_quality_faces(insv: &Path, tracks: &mut [Track], faces: &mut Faces, know
     jobs.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
     let debug = std::env::var_os("REFRAMER_DEBUG_FULLFACES").map(PathBuf::from);
     let t0 = std::time::Instant::now();
-    let mut found = 0;
+    let mut results: Vec<(usize, f64, Vec<f32>, Vec<u8>)> = Vec::new(); // track, time, face signature, crop
     let mut f = ff::frame::Video::empty();
     for (n, (k, ti, h)) in jobs.iter().enumerate() {
         if cancel.load(Ordering::Relaxed) {
@@ -1121,33 +1321,73 @@ fn full_quality_faces(insv: &Path, tracks: &mut [Track], faces: &mut Faces, know
         }
         let Some((rgb2, fc2)) = best_view else { continue };
         let sig = faces.embed(&rgb2, 640, 640, &fc2.kps)?;
+        results.push((*ti, *k, sig, rgb2));
+    }
+    // Score every face against the photos; the clearest matches become learned faces (saved to
+    // people/.learned/<name>/, used from now on), then everything is scored again with them.
+    // Footage faces are the hard angles the photos lack: from below, sunglasses, the day's light.
+    let rank = |gallery: &[(String, Vec<f32>)], sig: &[f32]| -> (String, f32, f32, Vec<(String, f32)>) {
         let mut per: Vec<(String, f32)> = Vec::new();
-        for (name, kv) in known {
-            let sc = kv.iter().zip(&sig).map(|(a, b)| a * b).sum::<f32>();
+        for (name, kv) in gallery {
+            let sc = kv.iter().zip(sig).map(|(a, b)| a * b).sum::<f32>();
             match per.iter_mut().find(|p| &p.0 == name) {
                 Some(p) => p.1 = p.1.max(sc),
                 None => per.push((name.clone(), sc)),
             }
         }
-        // Confident only when the best match clears the threshold AND beats the next person by a
-        // margin: checked on footage, close calls (0.37 vs 0.33) were the wrong person.
         let mut ranked = per.clone();
         ranked.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
         let runner_up = ranked.get(1).map(|r| r.1).unwrap_or(-1.0);
-        let name = match ranked.first() {
-            Some((nm, sc)) if *sc >= SAME_FACE && *sc - runner_up >= CLEAR_MARGIN => nm.clone(),
-            _ => String::new(),
-        };
+        let (n, s) = ranked.first().cloned().unwrap_or_default();
+        (n, s, s - runner_up, per)
+    };
+    let mut gallery: Vec<(String, Vec<f32>)> = known.to_vec();
+    let mut picks: HashMap<String, Vec<(f32, usize)>> = HashMap::new();
+    for (i, r) in results.iter().enumerate() {
+        let (n, s, margin, _) = rank(known, &r.2);
+        if s >= LEARN_SCORE && margin >= LEARN_MARGIN {
+            picks.entry(n).or_default().push((s, i));
+        }
+    }
+    let stem = insv.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+    let mut learned_n = 0;
+    for (name, mut list) in picks {
+        list.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap());
+        let mut kept: Vec<usize> = Vec::new();
+        for (_, i) in list {
+            if kept.len() < LEARN_PER_RECORDING && kept.iter().all(|&j| (results[j].1 - results[i].1).abs() >= 30.0) {
+                kept.push(i);
+            }
+        }
+        let dir = people_dir().map(|d| d.join(".learned").join(&name));
+        for i in kept {
+            gallery.push((name.clone(), results[i].2.clone()));
+            learned_n += 1;
+            if let Some(d) = &dir {
+                let _ = std::fs::create_dir_all(d);
+                let f = d.join(format!("{stem}_t{:06.1}.jpg", results[i].1));
+                if !f.exists() {
+                    let _ = image::RgbImage::from_raw(640, 640, results[i].3.clone()).map(|im| im.save(&f));
+                }
+            }
+        }
+    }
+    for (ti, k, sig, rgb2) in &results {
+        let (n, s, margin, per) = rank(&gallery, sig);
+        // Confident only when the best match clears the threshold AND beats the next person by a
+        // margin: checked on footage, close calls (0.37 vs 0.33) were the wrong person.
+        let name = if s >= SAME_FACE && margin >= CLEAR_MARGIN { n } else { String::new() };
         *tracks[*ti].full.entry(name.clone()).or_default() += 1;
-        found += 1;
         if let Some(dir) = &debug {
             let scores = per.iter().map(|(nm, s)| format!("{nm}{:+.2}", s)).collect::<Vec<_>>().join("_");
             let label = if name.is_empty() { "unknown" } else { name.as_str() };
-            let _ = image::RgbImage::from_raw(640, 640, rgb2).map(|im| {
+            let _ = image::RgbImage::from_raw(640, 640, rgb2.clone()).map(|im| {
                 im.save(dir.join(format!("t{:06.1}_track{ti:03}_{label}_{scores}.jpg", k)))
             });
         }
     }
+    let found = results.len();
+    eprintln!("  learned {learned_n} faces from this recording (people/.learned)");
     eprintln!("  full quality: {} checks, {} faces, {:.0} s", jobs.len(), found, t0.elapsed().as_secs_f64());
     Ok(found)
 }

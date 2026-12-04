@@ -27,11 +27,16 @@ Order agreed with Chance on 2026-12-04. Each step is checked on real footage bef
    linked on the sphere into tracks (one subject = one event). People close enough get a head view
    (searching upward for people standing over the low camera) for YuNet + SFace; faces matching
    people/<name>/ photos make the event a hidden "regular". A dog that keeps riding in one spot is
-   the pet riding along (hidden); out of the stroller it's an event. 3.5 min for 30 min.
-   Next: enrol Chance's and his dad's photos and check recognition; one-click "mark this event";
-   aim the view at the subject when an event is clicked.
+   the pet riding along (hidden); out of the stroller it's an event.
+   Regulars (done): photos (JPEG/PNG/HEIC) plus faces learned from footage; faces re-checked in
+   full quality from the .insv; regulars and the pet recognised by appearance (SigLIP 2) when no
+   face shows; the stroller pusher is a regular. On the demo: 114 person events -> about 20
+   strangers; dog events -> Zulu except real other dogs. About 6 min for 30 min.
 5. **Sound**: audio playback in sync with the picture.
-6. **Export**: marks, events and angles to 4K clips for Resolve (port of `rf export`: SDK stitch of
+6. **Usable editor**: a globe view (the whole sphere at a glance, as in Insta360 Studio) for
+   setting shots and keyframes, with events shown where they are on it; aim the view at the subject
+   when an event is clicked; one-click "mark this event"; marks and keyframes on the timeline.
+7. **Export**: marks, events and angles to 4K clips for Resolve (port of `rf export`: SDK stitch of
    marked ranges, AI angles, GPU render, NVENC).
 
 Marks will grow to carry events (kind, track id, time range, where in the 360).

@@ -64,7 +64,24 @@ its best sightings near a keyframe are checked again in the full-quality `.insv`
 detail; one frame of one lens per check, about 1 minute per 30 minutes of footage). A person counts
 as a regular when at least a third of their faces are confident matches (similarity >= 0.363 and
 at least 0.05 above the next enrolled person). `REFRAMER_DEBUG_FULLFACES=<folder>` saves every
-full-quality face crop named with its scores, for checking by eye. The folder name is the label. Then run Find people & animals again; it notices new or
+full-quality face crop named with its scores, for checking by eye.
+
+Learning from the footage: the clearest face matches in each recording (similarity >= 0.45 and
+0.10 clear of the next person, up to 8 per person, 30 s apart) are saved to
+`people/.learned/<name>/` and used like photos from then on. They add the angles photos lack: from
+below, sunglasses, outdoor light. Delete any that are wrong.
+
+Recognising regulars when no face is visible: every sighting at least 8 degrees tall (4 for animals)
+gets an appearance signature from SigLIP 2 (the highlights model; no extra model). Tracks their
+face confirmed give each regular's look on the day (clothes, build). Another track counts as that
+person when its average look is >= 0.94 similar and 0.02 clear of the other regulars, or as
+"Chance or Dad" when it's close to both. A track can't be someone seen elsewhere at the same moment.
+Whoever is seen right behind the pet riding along is "Pushing the stroller".
+
+The pet: name it in `people/pets.txt` (one line, e.g. `Zulu`). The pet riding in the stroller is
+found by where dog detections pile up; other dog tracks that look like it (>= 0.88, references
+grown from confident matches) get its name, unless the pet is seen elsewhere at the same moment.
+`REFRAMER_DEBUG_LOOKS=<folder>` saves a crop of every decided track with its score. The folder name is the label. Then run Find people & animals again; it notices new or
 changed photos by itself.
 
 The photos and the face signatures made from them (`people/.faces.json`) stay on this computer:

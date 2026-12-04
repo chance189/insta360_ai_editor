@@ -134,7 +134,7 @@ fn save_cache(lrv: &Path, events: &[Event]) {
 }
 
 /// SHA-256 of each model file, checked once and remembered (by size and modification time).
-fn verify_models(dir: &Path) -> Result<(), String> {
+pub(crate) fn verify_models(dir: &Path) -> Result<(), String> {
     let stamp = dir.join(".verified");
     let fingerprint: String = FILES
         .iter()
