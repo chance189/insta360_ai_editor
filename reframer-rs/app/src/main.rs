@@ -9,6 +9,7 @@
 //! shaders/view.frag (the 360 view), qml/main.qml (the window).
 #![recursion_limit = "1024"] // the cpp! macro expands C++ blocks recursively
 mod bridge;
+mod highlights;
 mod imu;
 mod player;
 mod stab;
@@ -16,7 +17,9 @@ mod stab;
 use bridge::Sink;
 use qmetaobject::prelude::*;
 use qmetaobject::{queued_callback, QPointer};
-use qttypes::{QVariant, QVariantList};
+use qttypes::{QVariant, QVariantList, QVariantMap};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::sync::mpsc::{channel, Sender};
 use std::thread::JoinHandle;
 
@@ -74,6 +77,14 @@ struct Backend {
     stab_changed: qt_signal!(),
     stab_frame: qt_signal!(),
     toggle_stab: qt_method!(fn(&mut self)),
+    // highlights
+    hl_items: qt_property!(QVariantList; NOTIFY hl_changed),
+    hl_status: qt_property!(QString; NOTIFY hl_changed),
+    hl_busy: qt_property!(bool; NOTIFY hl_changed),
+    hl_progress: qt_property!(f64; NOTIFY hl_changed),
+    hl_can_scan: qt_property!(bool; NOTIFY hl_changed),
+    hl_changed: qt_signal!(),
+    find_highlights: qt_method!(fn(&mut self)),
     // self-test: open, seek, screenshot, play a few seconds, screenshot, quit (--selftest OUT.png)
     selftest_state: qt_property!(i32; NOTIFY selftest_changed), // 0 off/waiting, 1 grab still, 2 playing, 3 grab playing, 4 quit
     selftest_file: qt_property!(QString; NOTIFY selftest_changed),
@@ -99,6 +110,41 @@ struct Backend {
     selftest: Option<SelfTest>,
     last_fps: f64,
     last_stab: Option<[f32; 9]>,
+    current_file: Option<std::path::PathBuf>,
+    hl_cancel: Option<Arc<AtomicBool>>,
+}
+
+/// Colour per highlight kind, for the list and the timeline markers.
+fn hl_color(label: &str) -> &'static str {
+    match label {
+        "Bridge or boardwalk" => "#f0a040",
+        "Water" => "#4fc3f7",
+        "Low sun" => "#ffd54f",
+        "Open field" => "#81c784",
+        "Woods trail" => "#a1887f",
+        "Street" => "#b0bec5",
+        _ => "#ce93d8", // looks different
+    }
+}
+
+fn hl_list(events: &[highlights::Event]) -> QVariantList {
+    events
+        .iter()
+        .map(|e| {
+            let mut m = QVariantMap::default();
+            m.insert("start".into(), QVariant::from(e.start));
+            m.insert("end".into(), QVariant::from(e.end));
+            m.insert("peak".into(), QVariant::from(e.peak));
+            m.insert("label".into(), QVariant::from(QString::from(e.label.as_str())));
+            m.insert("color".into(), QVariant::from(QString::from(hl_color(&e.label))));
+            m.insert("range".into(), QVariant::from(QString::from(format!("{} - {}", fmt_short(e.start), fmt_short(e.end)))));
+            QVariant::from(m)
+        })
+        .collect()
+}
+
+fn fmt_short(t: f64) -> String {
+    format!("{}:{:02}", (t / 60.0) as u32, (t % 60.0) as u32)
 }
 
 fn mat4(m: Option<[f32; 9]>) -> QVariant {
@@ -135,6 +181,11 @@ impl Backend {
             path = p.to_string(); // from the file dialog
         }
         self.stop();
+        if let Some(c) = self.hl_cancel.take() {
+            c.store(true, Ordering::Relaxed); // a scan of the previous recording
+        }
+        self.current_file = Some(std::path::PathBuf::from(&path));
+        self.load_highlights();
         self.status = format!("Opening {}...", path).into();
         self.position_changed();
         let me = QPointer::from(&*self);
@@ -271,6 +322,75 @@ impl Backend {
         self.position_changed();
     }
 
+    /// Cached highlights for the open recording, if it was scanned before.
+    fn load_highlights(&mut self) {
+        let lrv = self.current_file.as_deref().and_then(highlights::lrv_for);
+        self.hl_busy = false;
+        self.hl_progress = 0.0;
+        self.hl_can_scan = lrv.is_some() && highlights::tools_dir().is_some();
+        match lrv.as_deref().and_then(highlights::load_cached) {
+            Some(ev) => {
+                self.hl_items = hl_list(&ev);
+                self.hl_status = format!("{} highlights (from the last scan)", ev.len()).into();
+            }
+            None => {
+                self.hl_items = QVariantList::default();
+                self.hl_status = if lrv.is_none() {
+                    "Highlights need the camera's LRV file next to the recording.".into()
+                } else if !self.hl_can_scan {
+                    "Highlight models aren't installed (tools/models).".into()
+                } else {
+                    "Not scanned yet. Takes about 40 s for 30 min.".into()
+                };
+            }
+        }
+        self.hl_changed();
+    }
+
+    fn find_highlights(&mut self) {
+        if self.hl_busy {
+            return;
+        }
+        let Some(lrv) = self.current_file.as_deref().and_then(highlights::lrv_for) else { return };
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.hl_cancel = Some(cancel.clone());
+        self.hl_busy = true;
+        self.hl_progress = 0.0;
+        self.hl_status = "Starting...".into();
+        self.hl_changed();
+        let me = QPointer::from(&*self);
+        let on_progress = queued_callback(move |(f, msg): (f64, String)| {
+            if let Some(this) = me.as_pinned() {
+                let mut b = this.borrow_mut();
+                if b.hl_busy {
+                    b.hl_progress = f;
+                    b.hl_status = msg.into();
+                    b.hl_changed();
+                }
+            }
+        });
+        let me2 = QPointer::from(&*self);
+        let on_done = queued_callback(move |r: Result<Vec<highlights::Event>, String>| {
+            if let Some(this) = me2.as_pinned() {
+                let mut b = this.borrow_mut();
+                b.hl_busy = false;
+                match r {
+                    Ok(ev) => {
+                        b.hl_status = format!("Found {} highlights", ev.len()).into();
+                        b.hl_items = hl_list(&ev);
+                    }
+                    Err(e) if e == "cancelled" => {}
+                    Err(e) => b.hl_status = format!("Highlights failed: {e}").into(),
+                }
+                b.hl_changed();
+            }
+        });
+        std::thread::spawn(move || {
+            let r = highlights::scan(&lrv, &|f, m| on_progress((f, m)), &cancel);
+            on_done(r);
+        });
+    }
+
     fn toggle_stab(&mut self) {
         self.stab_on = !self.stab_on;
         self.stab_matrix = mat4(if self.stab_on { self.last_stab } else { None });
@@ -315,6 +435,9 @@ impl Backend {
 
 impl Drop for Backend {
     fn drop(&mut self) {
+        if let Some(c) = self.hl_cancel.take() {
+            c.store(true, Ordering::Relaxed);
+        }
         self.stop();
     }
 }
@@ -344,6 +467,10 @@ fn main() {
     if let Some(i) = args.iter().position(|a| a == "--stab-csv") {
         let v: Vec<f64> = args[i + 2..].iter().take(3).filter_map(|x| x.parse().ok()).collect();
         stab::write_csv(&args[0], &args[i + 1], v[0], v[1], v[2]);
+        return;
+    }
+    if args.iter().any(|a| a == "--highlights") {
+        highlights::print_scan(&args[0]);
         return;
     }
     if args.iter().any(|a| a == "--imu") {

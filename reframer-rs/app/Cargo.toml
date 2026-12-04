@@ -12,6 +12,10 @@ cpp = "0.5.11"
 # Gyroflow's camera metadata reader (gyro, accelerometer, lens data); same commit Gyroflow pins
 telemetry-parser = { git = "https://github.com/AdrianEddy/telemetry-parser.git", rev = "0c14d5e" }
 nalgebra = "0.33"
+# ONNX Runtime 1.24 (Microsoft's last official DirectML build), loaded at run time from tools/onnxruntime
+ort = { version = "=2.0.0-rc.12", default-features = false, features = ["std", "api-24", "load-dynamic", "directml"] }
+tokenizers = { version = "0.22", default-features = false, features = ["fancy-regex"] }
+sha2 = "0.10"
 ffmpeg-next = { version = "9.1.0", default-features = false, features = ["codec", "format"] }
 
 [build-dependencies]

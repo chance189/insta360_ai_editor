@@ -12,9 +12,16 @@ Order agreed with Chance on 2026-12-04. Each step is checked on real footage bef
    scored by how still distant scenery stays. Other cameras need the same measurement
    (`--imu`, `--imu-csv`, `--stab-csv` diagnostics). Later: Insta360's factory lens calibration
    (also in the file) instead of the fitted lens model, for cleaner seams.
-3. **Highlights**: an opt-in "Find highlights" pass over the fast LRV that timestamps scenery
-   hallmarks (bridges, water, viewpoints, anything visually distinctive), shown on the timeline
-   so you don't scrub 30 minutes to find them.
+   Fix (same day): gravity now comes from the accelerometer smoothed over 0.25 s. Raw 1 kHz
+   samples on the vibrating stroller (single readings up to 5 g) biased the horizon by 9-25 deg.
+   Checked against Insta360's own FlowState-levelled stitch at three moments: 1.3-2.2 deg.
+3. **Highlights** (done): "Find highlights" scans the LRV's keyframes (one per 2 s) with SigLIP 2
+   (Apache-2.0, ONNX, pinned + SHA-256 checked) on the GPU via ONNX Runtime 1.24 + DirectML
+   (Microsoft-signed DLLs from NuGet). Kinds: bridge/boardwalk, water, low sun, open field, woods
+   trail, street, plus "looks different" (novelty vs the minute before). Hits merge into time
+   ranges; results cached in analysis/. 38 s for 30 min; on the test recording 7 of 8 events were
+   real (both bridges, the pond, the overpass, leaving the house; a railing fence read as
+   "boardwalk"). Shown in the side panel and as coloured markers on the timeline.
 4. **People, faces and animals as events**: the same pass detects and tracks people and animals.
    Faces of the regulars (Chance, his dad) are enrolled once and ignored, since they're in every
    frame; everyone and everything else becomes an event you can mark in one click.

@@ -46,3 +46,5 @@ desktop.ini
 /tools/_dl/
 aqtinstall.log
 /reframer-rs/target/
+/tools/.ml-venv/
+/tools/onnxruntime/

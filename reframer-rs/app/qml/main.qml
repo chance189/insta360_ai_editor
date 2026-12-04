@@ -98,14 +98,56 @@ ApplicationWindow {
                     color: backend.stab_available ? "#7fd99a" : win.dim
                 }
                 Item { Layout.preferredHeight: 16 }
-                Label { text: "MARKS"; color: win.dim; font.pixelSize: 11; font.weight: Font.DemiBold; font.letterSpacing: 1 }
+                Label { text: "HIGHLIGHTS"; color: win.dim; font.pixelSize: 11; font.weight: Font.DemiBold; font.letterSpacing: 1 }
+                Button {
+                    text: backend.hl_busy ? "Finding highlights..." : (backend.hl_items.length ? "Scan again" : "Find highlights")
+                    enabled: backend.hl_can_scan && !backend.hl_busy
+                    highlighted: !backend.hl_items.length
+                    implicitWidth: 200; implicitHeight: win.btnH
+                    onClicked: backend.find_highlights()
+                }
+                ProgressBar {
+                    visible: backend.hl_busy
+                    value: backend.hl_progress
+                    Layout.fillWidth: true
+                }
                 Label {
-                    text: "Marking and export come in the next step."
+                    text: backend.hl_status
                     color: win.dim
+                    font.pixelSize: 12
                     wrapMode: Text.Wrap
                     Layout.fillWidth: true
                 }
-                Item { Layout.fillHeight: true }
+                ListView {
+                    id: hlList
+                    Layout.fillWidth: true
+                    Layout.fillHeight: true
+                    Layout.minimumHeight: 120
+                    clip: true
+                    spacing: 2
+                    model: backend.hl_items
+                    ScrollBar.vertical: ScrollBar {}
+                    delegate: Rectangle {
+                        required property var modelData
+                        width: hlList.width
+                        height: 40
+                        radius: 4
+                        color: hlMouse.containsMouse ? "#262a31" : "transparent"
+                        Rectangle { x: 6; width: 4; height: parent.height - 12; anchors.verticalCenter: parent.verticalCenter; radius: 2; color: modelData.color }
+                        Column {
+                            anchors.left: parent.left; anchors.leftMargin: 18; anchors.verticalCenter: parent.verticalCenter
+                            Label { text: modelData.label; font.pixelSize: 13; color: "#e4e7ec" }
+                            Label { text: modelData.range; font.pixelSize: 11; color: win.dim; font.family: "Consolas" }
+                        }
+                        MouseArea {
+                            id: hlMouse
+                            anchors.fill: parent
+                            hoverEnabled: true
+                            cursorShape: Qt.PointingHandCursor
+                            onClicked: backend.seek(modelData.start)
+                        }
+                    }
+                }
                 Label {
                     text: "Space play/pause · ←/→ frame · Shift+←/→ 1 s\nDrag to look around · wheel to zoom"
                     color: win.dim
@@ -208,6 +250,20 @@ ApplicationWindow {
                         from: 0
                         to: Math.max(1, backend.duration)
                         onMoved: backend.seek(value)
+                        // highlight markers along the track
+                        Repeater {
+                            model: backend.hl_items
+                            Rectangle {
+                                required property var modelData
+                                x: scrub.leftPadding + modelData.start / scrub.to * scrub.availableWidth
+                                width: Math.max(3, (modelData.end - modelData.start) / scrub.to * scrub.availableWidth)
+                                y: scrub.topPadding + scrub.availableHeight / 2 - 11
+                                height: 5
+                                radius: 2
+                                color: modelData.color
+                                opacity: 0.9
+                            }
+                        }
                     }
                     Binding { target: scrub; property: "value"; value: backend.position; when: !scrub.pressed }
                     Button {

@@ -32,7 +32,12 @@ pub fn calibration_for(camera: &str) -> Option<Calibration> {
 }
 
 const RATE: f64 = 200.0; // stored orientations per second (interpolated in between)
-const KP: f64 = 0.35; // accelerometer pull toward level, 1/s (~3 s time constant: ignores bumps)
+const KP: f64 = 0.5; // accelerometer pull toward level, 1/s (~2 s time constant: ignores bumps)
+/// The stroller shakes the camera hard (single readings reach 5 g). Raw 1 kHz accelerometer samples
+/// fed straight into the filter bias it by 10-15 deg (normalising and gating a vibrating signal
+/// doesn't average out), so gravity is taken from the accelerometer smoothed over ~0.25 s.
+/// Measured against Insta360's own FlowState-levelled stitch: 0.2-3 deg instead of 9-25 deg.
+const ACCEL_TAU: f64 = 0.25;
 const HEADING_SIGMA: f64 = 0.8; // seconds of smoothing on the direction of travel
 
 pub struct Stabilizer {
@@ -52,10 +57,13 @@ impl Stabilizer {
         // start level: rotate the measured "up" onto world up
         let a0 = to_lens(s[first].accl?).normalize();
         let mut q = UnitQuaternion::rotation_between(&a0, &up).unwrap_or_else(UnitQuaternion::identity);
+        // diagnostic overrides for tuning the gravity pull (strength and sign)
+        let kp = std::env::var("REFRAMER_STAB_KP").ok().and_then(|v| v.parse::<f64>().ok()).unwrap_or(KP);
         let t0 = s[first].timestamp_ms / 1000.0;
         let mut out = Vec::with_capacity(((s.last()?.timestamp_ms / 1000.0 - t0) * RATE) as usize + 2);
         let mut next = t0;
         let mut prev_t = t0;
+        let mut a_smooth = to_lens(s[first].accl?);
         for x in &s[first..] {
             let t = x.timestamp_ms / 1000.0;
             let dt = (t - prev_t).clamp(0.0, 0.05);
@@ -64,12 +72,13 @@ impl Stabilizer {
             // body rates in the lens frame. Rates are pseudovectors: the axis mapping is a mirror
             // (det -1), so they flip sign on top of the mapping; accelerations don't.
             let mut w = -to_lens(g).map(f64::to_radians);
-            let a = to_lens(a);
+            a_smooth += (to_lens(a) - a_smooth) * (1.0 - (-dt / ACCEL_TAU).exp());
+            let a = a_smooth;
             let an = a.norm();
-            if (6.0..14.0).contains(&an) {
+            if (7.0..12.5).contains(&an) {
                 // where the camera thinks "up" is vs where gravity says it is (both in the lens frame)
                 let predicted = q.inverse_transform_vector(&up);
-                w += KP * (a / an).cross(&predicted); // Mahony: turn the estimate toward gravity
+                w += kp * (a / an).cross(&predicted); // Mahony: turn the estimate toward gravity
             }
             if dt > 0.0 {
                 q *= UnitQuaternion::from_scaled_axis(w * dt);
