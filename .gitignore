@@ -1,0 +1,35 @@
+# Python environment (rebuild with: python reframer.py setup)
+.venv/
+__pycache__/
+*.py[cod]
+
+# Detection models, downloaded by setup
+models/
+
+# Anything the tool generates if it's run against footage in this folder
+proxies/
+renders/
+analysis/
+*_sheets*/
+*_scan/
+*_track_*.json
+*.part.mp4
+*.cmds.txt
+*.json.bak
+*.json.tmp
+
+# Footage never belongs in the repo
+*.insv
+*.insp
+*.lrv
+*.mp4
+*.mov
+*.mkv
+*.dng
+
+# OS and editor clutter
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/

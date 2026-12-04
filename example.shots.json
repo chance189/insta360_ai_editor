@@ -1,0 +1,27 @@
+{
+  "source": "360/S01.mp4",
+  "output": {"width": 3840, "height": 2160, "codec": "prores_hq", "dir": "renders"},
+  "shots": [
+    {
+      "name": "01_establish",
+      "in": 3.0,
+      "out": 7.0,
+      "note": "wide on the trail ahead, slow push in",
+      "keyframes": [
+        {"t": 0.0, "yaw": 0, "pitch": -5, "roll": 0, "fov": 110, "ease": "ease"},
+        {"t": 4.0, "yaw": 5, "pitch": -8, "roll": 0, "fov": 85}
+      ]
+    },
+    {
+      "name": "02_zulu_follow",
+      "in": 12.5,
+      "out": 17.5,
+      "note": "follow Zulu as he runs past on the left",
+      "keyframes": [
+        {"t": 0.0, "yaw": -40, "pitch": -20, "roll": 0, "fov": 70, "ease": "spline"},
+        {"t": 2.0, "yaw": -85, "pitch": -22, "roll": 0, "fov": 68, "ease": "spline"},
+        {"t": 4.5, "yaw": -140, "pitch": -15, "roll": 0, "fov": 75}
+      ]
+    }
+  ]
+}

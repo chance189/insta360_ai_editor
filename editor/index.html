@@ -1,0 +1,892 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Reframer</title>
+<style>
+  :root { --bg:#111317; --panel:#181b21; --line:#2a2f38; --text:#e7e9ee; --dim:#8b93a3; --accent:#ffb020; --key:#4fc3f7; --bad:#ff5a5a; --ok:#58d68d; }
+  * { box-sizing: border-box; }
+  html, body { margin:0; height:100%; background:var(--bg); color:var(--text); font:13px/1.35 system-ui, "Segoe UI", sans-serif; }
+  body { display:grid; grid-template-rows:44px 1fr; grid-template-columns:270px 1fr; height:100vh; overflow:hidden; }
+  header { grid-column:1/3; display:flex; align-items:center; gap:8px; padding:0 12px; background:var(--panel); border-bottom:1px solid var(--line); }
+  header .title { font-weight:600; letter-spacing:.3px; }
+  header .file { color:var(--dim); margin-right:auto; }
+  header .dot { width:8px; height:8px; border-radius:50%; background:var(--ok); display:inline-block; margin-right:4px; }
+  header .dot.dirty { background:var(--accent); }
+  button { background:#232833; color:var(--text); border:1px solid var(--line); border-radius:6px; padding:5px 10px; font:inherit; cursor:pointer; }
+  button:hover { border-color:#45506a; } button.primary { background:#2b3a55; border-color:#3d5683; }
+  button:disabled, input:disabled, select:disabled, textarea:disabled { opacity:.4; cursor:default; }
+  aside { background:var(--panel); border-right:1px solid var(--line); display:flex; flex-direction:column; min-height:0; }
+  aside h3, .panel h3 { margin:10px 12px 6px; font-size:11px; letter-spacing:.8px; text-transform:uppercase; color:var(--dim); font-weight:600; }
+  #shotList { overflow:auto; flex:1; min-height:80px; }
+  .shot { padding:7px 12px; border-left:3px solid transparent; cursor:pointer; }
+  .shot:hover { background:#1e222a; } .shot.sel { background:#212736; border-left-color:var(--accent); }
+  .shot .n { font-weight:600; } .shot .m { color:var(--dim); font-size:12px; }
+  .shot .note { color:#aab3c4; font-size:12px; margin-top:2px; }
+  .rowbtns { display:flex; gap:6px; padding:8px 12px; flex-wrap:wrap; }
+  .fields { padding:4px 12px 10px; display:grid; grid-template-columns:62px 1fr; gap:5px 8px; align-items:center; }
+  .fields label { color:var(--dim); }
+  input, select, textarea { background:#0f1115; color:var(--text); border:1px solid var(--line); border-radius:5px; padding:4px 6px; font:inherit; width:100%; }
+  textarea { resize:vertical; min-height:38px; }
+  main { display:grid; grid-template-rows:1fr auto 96px; min-height:0; min-width:0; }
+  #stage { position:relative; display:flex; align-items:center; justify-content:center; min-height:0; background:#0a0b0d; }
+  #view { background:#000; box-shadow:0 0 0 1px #000, 0 6px 30px rgba(0,0,0,.5); cursor:grab; }
+  #view.drag { cursor:grabbing; }
+  #overlay { position:absolute; pointer-events:none; }
+  #hud { position:absolute; left:10px; top:8px; font:12px/1.4 ui-monospace, Consolas, monospace; background:rgba(0,0,0,.55); padding:6px 9px; border-radius:6px; }
+  #hud .live { color:var(--accent); } #hud .keyed { color:var(--key); }
+  #empty { position:absolute; color:var(--dim); text-align:center; }
+  #lower { display:flex; gap:12px; padding:10px 12px; border-top:1px solid var(--line); background:var(--panel); align-items:flex-start; }
+  #mini { width:384px; height:192px; border-radius:4px; cursor:crosshair; background:#000; flex:none; }
+  .panel { flex:1; min-width:0; }
+  .panel .fields { grid-template-columns:repeat(6, auto 1fr); padding:0; }
+  .panel .rowbtns { padding:8px 0 0; }
+  .help { color:var(--dim); font-size:12px; margin-top:8px; line-height:1.6; }
+  kbd { background:#262b36; border:1px solid #39404e; border-bottom-width:2px; border-radius:4px; padding:0 4px; font:11px ui-monospace, Consolas, monospace; color:#cfd5e0; }
+  #timeline { width:100%; height:96px; display:block; background:#0d0f13; border-top:1px solid var(--line); cursor:pointer; }
+  #toast { position:fixed; right:16px; bottom:112px; background:#263247; border:1px solid #3d5683; padding:8px 12px; border-radius:8px; opacity:0; transition:opacity .25s; pointer-events:none; max-width:420px; }
+  #toast.show { opacity:1; }
+  #banner { display:none; position:fixed; left:50%; top:52px; transform:translateX(-50%); background:#3a2b12; border:1px solid #7a5a1c; padding:8px 12px; border-radius:8px; z-index:5; }
+  #renderStatus { color:var(--dim); font-size:12px; max-width:420px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  .tabs { display:flex; border-bottom:1px solid var(--line); }
+  .tab { flex:1; border:none; border-radius:0; background:transparent; padding:10px; color:var(--dim); border-bottom:2px solid transparent; }
+  .tab.sel { color:var(--text); border-bottom-color:var(--accent); }
+  .pane { display:flex; flex-direction:column; min-height:0; flex:1; }
+  .mark { padding:7px 12px; border-left:3px solid transparent; cursor:pointer; }
+  .mark:hover { background:#1e222a; } .mark.sel { background:#1d2a22; border-left-color:var(--ok); }
+  .mark .n { font-weight:600; color:#9be8b8; } .mark .m { color:var(--dim); font-size:12px; }
+  video { position:fixed; left:0; top:0; width:2px; height:2px; opacity:0; pointer-events:none; }
+</style>
+</head>
+<body>
+<header>
+  <span class="title">Reframer</span>
+  <span class="file"><span id="dirtyDot" class="dot"></span><span id="fileName"></span></span>
+  <span id="renderStatus"></span>
+  <select id="srcPick" title="Which file to view" style="width:auto; max-width:260px"></select>
+  <button id="btnPlayEdit" title="Shift+Space: play every shot in order">&#9654; Play edit</button>
+  <button id="btnUndo" title="Ctrl+Z">Undo</button>
+  <button id="btnRedo" title="Ctrl+Shift+Z">Redo</button>
+  <button id="btnDraft" title="Save, then render this shot at draft quality">Render draft</button>
+  <button id="btnFinal" title="Save, then render this shot at full quality">Render final</button>
+  <button id="btnSave" class="primary" title="Ctrl+S">Save</button>
+</header>
+
+<aside>
+  <div class="tabs"><button id="tabShots" class="tab sel">Shots</button><button id="tabMarks" class="tab">Marks</button></div>
+  <div id="paneShots" class="pane">
+    <div id="shotList"></div>
+    <div class="rowbtns">
+      <button id="btnNewShot" title="N">+ New shot</button>
+      <button id="btnDupShot">Duplicate</button>
+      <button id="btnDelShot">Delete</button>
+    </div>
+    <h3>Selected shot</h3>
+    <div class="fields" id="shotFields">
+      <label>Name</label><input id="fName">
+      <label>In (s)</label><input id="fIn" type="number" step="0.01">
+      <label>Out (s)</label><input id="fOut" type="number" step="0.01">
+      <label>Speed</label><input id="fSpeed" type="number" step="0.25" min="0.05" max="32" title="4 = hyperlapse, 0.5 = slow motion (needs high frame rate footage)">
+      <label>Blur (&deg;)</label><input id="fBlur" type="number" step="15" min="0" max="360" title="motion blur shutter angle; 180 is natural, 0 is off">
+      <label>Source</label><select id="fSrc"></select>
+      <label>Note</label><textarea id="fNote"></textarea>
+    </div>
+    <div class="rowbtns">
+      <button id="btnSetIn" title="I">Set in here</button>
+      <button id="btnSetOut" title="O">Set out here</button>
+    </div>
+  </div>
+  <div id="paneMarks" class="pane" style="display:none">
+    <div id="markList" style="overflow:auto; flex:1; min-height:80px"></div>
+    <div class="rowbtns">
+      <button id="btnMark" title="M">Mark (M)</button>
+      <button id="btnMarkShot" title="Make a shot covering this mark">Make shot</button>
+      <button id="btnDelMark">Delete</button>
+    </div>
+    <h3>Selected mark</h3>
+    <div class="fields" id="markFields">
+      <label>Note</label><textarea id="mNote" placeholder="what matters here, e.g. Zulu playing, my face"></textarea>
+      <label>Focus</label><select id="mFocus"><option>auto</option><option>face</option><option>dog</option><option>person</option><option>point</option><option>none</option></select>
+      <label>Start (s)</label><input id="mStart" type="number" step="0.01">
+      <label>End (s)</label><input id="mEnd" type="number" step="0.01">
+      <label>Points</label><span id="mPoints" style="color:var(--dim)"></span>
+    </div>
+    <div class="rowbtns">
+      <button id="btnPoint" title="P">Focus point here (P)</button>
+      <button id="btnClearPts">Clear points</button>
+    </div>
+    <div class="help" style="padding:0 12px 10px">Press M at the start of something worth keeping and M again at the end. The note and focus tell Claude what to follow. A focus point (P, or Alt+click on the 360 map) pins the exact subject.</div>
+  </div>
+</aside>
+
+<main>
+  <div id="stage">
+    <canvas id="view"></canvas>
+    <svg id="overlay"></svg>
+    <div id="hud"></div>
+    <div id="empty"></div>
+  </div>
+  <div id="lower">
+    <canvas id="mini" width="768" height="384" title="Click or drag to aim the camera"></canvas>
+    <div class="panel">
+      <h3 style="margin:0 0 8px">Keyframe <span id="keyLabel" style="color:var(--key)"></span></h3>
+      <div class="fields">
+        <label>t (s)</label><input id="kT" type="number" step="0.01">
+        <label>Yaw</label><input id="kYaw" type="number" step="0.5">
+        <label>Pitch</label><input id="kPitch" type="number" step="0.5">
+        <label>Roll</label><input id="kRoll" type="number" step="0.5">
+        <label>FOV</label><input id="kFov" type="number" step="0.5">
+        <label>Dist</label><input id="kDist" type="number" step="0.05" min="0" max="1" title="0 normal lens, 1 tiny planet">
+        <label>Spin</label><input id="kSpin" type="number" step="1" title="extra full turns on the way to the next key">
+        <label>Ease</label><select id="kEase"><option>ease</option><option>spline</option><option>linear</option><option>in</option><option>out</option><option>hold</option></select>
+      </div>
+      <div class="rowbtns">
+        <button id="btnKey" class="primary" title="K">Key current view</button>
+        <button id="btnDelKey" title="Delete">Delete key</button>
+        <button id="btnPrevKey" title="[">&#9664; Prev key</button>
+        <button id="btnNextKey" title="]">Next key &#9654;</button>
+        <button id="btnPlay" title="Space">Play shot</button>
+      </div>
+      <div class="help">
+        Drag the view to aim &middot; wheel zooms &middot; Shift+wheel tiny planet &middot; double-click centers a spot &middot; click the 360 map to point there<br>
+        <kbd>Space</kbd> play <kbd>&larr;</kbd><kbd>&rarr;</kbd> frame <kbd>Shift</kbd>+arrows 1s <kbd>K</kbd> key view
+        <kbd>[</kbd><kbd>]</kbd> prev/next key <kbd>Q</kbd><kbd>E</kbd> roll <kbd>R</kbd> level <kbd>I</kbd><kbd>O</kbd> in/out
+        <kbd>N</kbd> new shot <kbd>M</kbd> mark <kbd>P</kbd> focus point <kbd>Shift+Space</kbd> play edit <kbd>G</kbd> thirds <kbd>L</kbd> loop <kbd>Ctrl+S</kbd> save
+      </div>
+    </div>
+  </div>
+  <canvas id="timeline"></canvas>
+</main>
+
+<video id="vid" playsinline preload="auto"></video>
+<div id="toast"></div>
+<div id="banner">The project file changed on disk. <button id="btnTakeDisk">Load theirs</button> <button id="btnKeepMine">Keep mine</button></div>
+
+<script src="/camera.js"></script>
+<script>
+"use strict";
+const $ = (id) => document.getElementById(id);
+const vid = $("vid"), view = $("view"), mini = $("mini"), tl = $("timeline");
+const S = {
+  proj: null, sources: [], defaultSrc: null, mtime: 0, file: "",
+  shot: -1, key: -1, srcIdx: -1, mark: -1, pendingMark: null, seq: null, tab: "shots",
+  cam: { yaw: 0, pitch: 0, roll: 0, fov: 90, distance: 0 }, live: true,
+  dirty: false, undo: [], redo: [], loop: true, thirds: true,
+  keysCache: null, newFrame: true, saving: false,
+};
+const r2 = (x) => Math.round(x * 100) / 100, r3 = (x) => Math.round(x * 1000) / 1000;
+
+// ---------------------------------------------------------------- data helpers
+const shots = () => (S.proj && S.proj.shots) || [];
+const curShot = () => shots()[S.shot] || null;
+const outW = () => (S.proj.output && S.proj.output.width) || 3840;
+const outH = () => (S.proj.output && S.proj.output.height) || 2160;
+const src = () => S.sources[S.srcIdx] || null;
+const fps = () => (src() && src().fps) || 30;
+const duration = () => (src() && src().duration) || vid.duration || 0;
+const shotSrc = (s) => (s && s._src != null ? s._src : (S.defaultSrc ?? 0));
+const marks = () => (S.proj && S.proj.marks) || [];
+const curMark = () => marks()[S.mark] || null;
+const isRaw = () => !!(src() && src().raw);
+const rate = (s) => Math.max(0.0625, Math.min(16, (s && +s.speed) || 1));
+function keys() {
+  const s = curShot();
+  if (!S.keysCache) S.keysCache = Cam.prepare(s ? s.keyframes : []);
+  return S.keysCache;
+}
+function invalidate() { S.keysCache = null; }
+
+function snapshot() { return JSON.stringify({ p: S.proj, shot: S.shot, key: S.key, mark: S.mark }); }
+function mutate(fn) {
+  S.undo.push(snapshot()); if (S.undo.length > 200) S.undo.shift();
+  S.redo = [];
+  fn(); invalidate(); setDirty(true); refreshPanels();
+}
+function restore(snap) {
+  const o = JSON.parse(snap); S.proj = o.p; S.shot = o.shot; S.key = o.key; S.mark = o.mark ?? -1; invalidate(); setDirty(true);
+  if (curShot()) setSource(shotSrc(curShot())); refreshPanels();
+}
+function undo() { if (S.undo.length) { S.redo.push(snapshot()); restore(S.undo.pop()); } }
+function redo() { if (S.redo.length) { S.undo.push(snapshot()); restore(S.redo.pop()); } }
+function setDirty(d) { S.dirty = d; $("dirtyDot").classList.toggle("dirty", d); document.title = (d ? "* " : "") + "Reframer - " + S.file; }
+
+function toast(msg, ms = 2200) {
+  const t = $("toast"); t.textContent = msg; t.classList.add("show");
+  clearTimeout(toast.h); toast.h = setTimeout(() => t.classList.remove("show"), ms);
+}
+const fmt = (t) => { const m = Math.floor(t / 60), s = t - m * 60; return `${String(m).padStart(2, "0")}:${s.toFixed(2).padStart(5, "0")}`; };
+
+// ---------------------------------------------------------------- load / save
+async function load(keepSelection) {
+  const r = await fetch("/api/project"); const d = await r.json();
+  if (d.error) { toast("Load failed: " + d.error, 6000); return; }
+  const prevShotName = curShot() && curShot().name;
+  S.proj = d.project; S.sources = d.sources; S.defaultSrc = d.default_source; S.mtime = d.mtime; S.file = d.file;
+  if (!S.proj.shots) S.proj.shots = [];
+  S.proj.shots.forEach((s, i) => { s._src = d.shot_sources[i]; });
+  if (!S.proj.marks) S.proj.marks = [];
+  S.proj.marks.forEach((m, i) => { m._src = d.mark_sources[i]; });
+  if (S.mark >= S.proj.marks.length) S.mark = -1;
+  $("fileName").textContent = d.file;
+  $("fSrc").innerHTML = S.sources.filter((x) => !x.raw).map((x) => `<option value="${x.index}">${x.name}</option>`).join("");
+  $("srcPick").innerHTML = S.sources.map((x, i) => `<option value="${i}">${x.raw ? "[raw] " : ""}${x.name}</option>`).join("");
+  let idx = keepSelection && prevShotName ? shots().findIndex((s) => s.name === prevShotName) : -1;
+  if (idx < 0) idx = shots().length ? 0 : -1;
+  S.undo = []; S.redo = []; setDirty(false); invalidate();
+  selectShot(idx, true);
+  if (idx < 0 && S.sources.length) setSource(S.defaultSrc ?? 0);
+}
+
+function cleanJSON() {
+  return JSON.stringify(S.proj, (k, v) => (k.startsWith("_") ? undefined : v), 2);
+}
+async function save() {
+  S.saving = true;
+  try {
+    const r = await fetch("/api/project", { method: "POST", headers: { "Content-Type": "application/json" }, body: cleanJSON() });
+    const d = await r.json();
+    if (!d.ok) throw new Error(d.error || "save failed");
+    S.mtime = d.mtime; setDirty(false); toast("Saved " + S.file);
+  } catch (e) { toast("Save failed: " + e.message, 6000); }
+  S.saving = false;
+}
+
+setInterval(async () => {
+  if (S.saving || !S.proj) return;
+  try {
+    const d = await (await fetch("/api/mtime")).json();
+    if (d.mtime > S.mtime + 1e-6) {
+      if (!S.dirty) { await load(true); toast("Loaded changes from disk"); }
+      else $("banner").style.display = "block";
+    }
+  } catch (e) { /* server gone */ }
+}, 2000);
+$("btnTakeDisk").onclick = async () => { $("banner").style.display = "none"; await load(true); toast("Loaded the version on disk"); };
+$("btnKeepMine").onclick = async () => { $("banner").style.display = "none"; await save(); };
+
+// ---------------------------------------------------------------- source / selection
+function setSource(i) {
+  if (i === S.srcIdx || !S.sources[i]) return;
+  S.srcIdx = i; vid.src = S.sources[i].proxy; S.newFrame = true;
+  vid.addEventListener("loadedmetadata", () => { const s = curShot(); seek(s ? s.in : 0); }, { once: true });
+}
+function selectShot(i, keepPlayhead) {
+  S.shot = i; S.key = -1; invalidate();
+  const s = curShot();
+  if (s) {
+    const want = shotSrc(s);
+    if (want !== S.srcIdx) setSource(want);
+    else if (!keepPlayhead) seek(s.in);
+    if (s.keyframes && s.keyframes.length) S.live = false;
+  }
+  refreshPanels();
+}
+function selectKey(k, doSeek = true) {
+  S.key = k; const s = curShot();
+  if (s && doSeek && s.keyframes[k]) { seek(s.in + s.keyframes[k].t); S.live = false; }
+  refreshPanels();
+}
+
+// ---------------------------------------------------------------- transport
+function seek(t) {
+  t = Math.max(0, Math.min(duration() || t, t));
+  vid.currentTime = t;
+  if (keys().length && curShot()) S.live = false;
+}
+function step(n) { vid.pause(); seek(vid.currentTime + n / fps()); }
+function togglePlay() {
+  const s = curShot();
+  if (S.seq) { stopSeq(); return; }
+  if (!vid.paused) { vid.pause(); return; }
+  vid.playbackRate = rate(s);
+  if (s && (vid.currentTime < s.in - 1e-3 || vid.currentTime >= s.out - 1 / fps())) seek(s.in);
+  if (keys().length) S.live = false;
+  vid.play();
+}
+function relT() { const s = curShot(); return s ? vid.currentTime - s.in : vid.currentTime; }
+
+// ---------------------------------------------------------------- keyframes
+function keyAtPlayhead() {
+  const s = curShot(); if (!s) return -1;
+  const t = relT(), tol = 0.5 / fps();
+  return s.keyframes.findIndex((k) => Math.abs(k.t - t) <= tol);
+}
+function keyView() {
+  if (isRaw()) { toast("This is a raw camera file: mark it (M) instead"); return; }
+  const s = curShot();
+  if (!s) { toast("Make a shot first (N)"); return; }
+  const t = r3(Math.max(0, Math.min(s.out - s.in, relT())));
+  const c = S.cam;
+  mutate(() => {
+    let i = keyAtPlayhead();
+    const k = { t, yaw: r2(Cam.wrap180(c.yaw)), pitch: r2(c.pitch), roll: r2(c.roll), fov: r2(c.fov) };
+    if (c.distance) k.distance = r2(c.distance);
+    if (i >= 0) { Object.assign(s.keyframes[i], k); }
+    else { k.ease = "ease"; s.keyframes.push(k); }
+    s.keyframes.sort((a, b) => a.t - b.t);
+    S.key = s.keyframes.findIndex((x) => x.t === t);
+  });
+  S.live = false;
+}
+function deleteKey() {
+  const s = curShot(); if (!s || S.key < 0) return;
+  mutate(() => { s.keyframes.splice(S.key, 1); S.key = Math.min(S.key, s.keyframes.length - 1); });
+}
+function jumpKey(dir) {
+  const s = curShot(); if (!s || !s.keyframes.length) return;
+  const t = relT(), eps = 0.5 / fps();
+  const ks = s.keyframes.map((k, i) => [k.t, i]);
+  const hit = dir > 0 ? ks.find(([kt]) => kt > t + eps) : ks.slice().reverse().find(([kt]) => kt < t - eps);
+  if (hit) { vid.pause(); selectKey(hit[1]); }
+}
+
+// ---------------------------------------------------------------- shots
+function uniqueName(base) {
+  const names = new Set(shots().map((s) => s.name)); let i = 1, n;
+  do { n = `${base}_${String(i).padStart(2, "0")}`; i++; } while (names.has(n));
+  return n;
+}
+function newShot() {
+  if (!S.sources.length) return;
+  if (isRaw()) { toast("Shots need a stitched 360 file. Mark this one (M), then stitch it: rf stitch VID_....insv --preview", 5000); return; }
+  const t = vid.currentTime, d = duration();
+  mutate(() => {
+    const s = { name: uniqueName("shot"), in: r3(t), out: r3(Math.min(d || t + 5, t + 5)), keyframes: [] };
+    if (S.srcIdx !== (S.defaultSrc ?? -1)) s.source = S.sources[S.srcIdx].ref;
+    s._src = S.srcIdx;
+    S.proj.shots.push(s); S.shot = S.proj.shots.length - 1; S.key = -1;
+  });
+  S.live = true;
+  toast("New shot. Aim and press K to add keyframes.");
+}
+function dupShot() {
+  const s = curShot(); if (!s) return;
+  mutate(() => {
+    const c = JSON.parse(JSON.stringify(s)); c.name = uniqueName(s.name.replace(/_\d+$/, ""));
+    S.proj.shots.splice(S.shot + 1, 0, c); S.shot += 1; S.key = -1;
+  });
+}
+function delShot() {
+  const s = curShot(); if (!s) return;
+  if (!confirm(`Delete shot "${s.name}"?`)) return;
+  mutate(() => { S.proj.shots.splice(S.shot, 1); S.shot = Math.min(S.shot, shots().length - 1); S.key = -1; });
+}
+function setIn() {
+  const s = curShot(); if (!s) return;
+  const t = r3(vid.currentTime); if (t >= s.out) { toast("In must be before out"); return; }
+  mutate(() => { const d = s.in - t; s.keyframes.forEach((k) => (k.t = r3(k.t + d))); s.in = t; });
+}
+function setOut() {
+  const s = curShot(); if (!s) return;
+  const t = r3(vid.currentTime); if (t <= s.in) { toast("Out must be after in"); return; }
+  mutate(() => { s.out = t; });
+}
+
+// ---------------------------------------------------------------- marks
+function setTab(t) {
+  S.tab = t;
+  $("tabShots").classList.toggle("sel", t === "shots"); $("tabMarks").classList.toggle("sel", t === "marks");
+  $("paneShots").style.display = t === "shots" ? "" : "none"; $("paneMarks").style.display = t === "marks" ? "" : "none";
+}
+$("tabShots").onclick = () => setTab("shots"); $("tabMarks").onclick = () => setTab("marks");
+function nextMarkId() {
+  const used = new Set(marks().map((m) => m.id)); let i = 1, id;
+  do { id = "M" + String(i).padStart(2, "0"); i++; } while (used.has(id));
+  return id;
+}
+function markKey() {
+  if (!S.sources.length) return;
+  const t = r3(vid.currentTime);
+  if (!S.pendingMark || S.pendingMark.src !== S.srcIdx) {
+    S.pendingMark = { t, src: S.srcIdx }; toast("Mark started. Press M again where it ends."); return;
+  }
+  const a = Math.min(S.pendingMark.t, t), b = Math.max(S.pendingMark.t, t); S.pendingMark = null;
+  if (b - a < 0.3) { toast("Mark too short"); return; }
+  let made;
+  mutate(() => {
+    made = { id: nextMarkId(), start: a, end: b, note: "", focus: "auto" };
+    if (S.srcIdx !== (S.defaultSrc ?? -1)) made.source = S.sources[S.srcIdx].ref;
+    made._src = S.srcIdx;
+    S.proj.marks.push(made);
+    S.proj.marks.sort((x, y) => (x._src - y._src) || (x.start - y.start));
+    S.mark = S.proj.marks.indexOf(made);
+  });
+  setTab("marks"); setTimeout(() => $("mNote").focus(), 0);
+  toast(`${made.id}: ${fmt(a)} to ${fmt(b)}. Add a note about what matters.`);
+}
+function selectMark(i, doSeek = true) {
+  S.mark = i; const m = curMark();
+  if (m && doSeek) {
+    if (shotSrc(m) !== S.srcIdx) { S.shot = -1; setSource(shotSrc(m)); vid.addEventListener("loadedmetadata", () => seek(m.start), { once: true }); }
+    else seek(m.start);
+  }
+  refreshPanels();
+}
+function markAtPlayhead() {
+  const t = vid.currentTime;
+  return marks().findIndex((m) => shotSrc(m) === S.srcIdx && t >= m.start - 1e-3 && t <= m.end + 1e-3);
+}
+function addPoint(yaw, pitch) {
+  if (isRaw()) { toast("Focus points need a stitched 360 file (raw camera views have no fixed directions)"); return; }
+  let i = curMark() && shotSrc(curMark()) === S.srcIdx && vid.currentTime >= curMark().start - 1e-3 && vid.currentTime <= curMark().end + 1e-3 ? S.mark : markAtPlayhead();
+  if (i < 0) { toast("Put the playhead inside a mark first"); return; }
+  const m = marks()[i];
+  mutate(() => { (m.points = m.points || []).push({ t: r3(vid.currentTime), yaw: r2(Cam.wrap180(yaw)), pitch: r2(pitch) }); S.mark = i; });
+  toast(`Focus point added to ${m.id}`);
+}
+function markShot() {
+  const m = curMark(); if (!m) return;
+  if (S.sources[shotSrc(m)].raw) { toast("Stitch this recording first (rf stitch ... --preview), then autodirect or make shots on the stitched file", 5000); return; }
+  mutate(() => {
+    const sh = { name: uniqueName(m.id), in: m.start, out: m.end, note: m.note || "", keyframes: [] };
+    if (m.source) sh.source = m.source;
+    sh._src = shotSrc(m);
+    S.proj.shots.push(sh); S.shot = S.proj.shots.length - 1; S.key = -1;
+  });
+  setTab("shots"); S.live = true; toast("Shot made. Aim and key it, or ask Claude to autodirect the mark.");
+}
+function delMark() {
+  const m = curMark(); if (!m) return;
+  mutate(() => { S.proj.marks.splice(S.mark, 1); S.mark = Math.min(S.mark, marks().length - 1); });
+}
+$("btnMark").onclick = markKey; $("btnMarkShot").onclick = markShot; $("btnDelMark").onclick = delMark;
+$("btnPoint").onclick = () => addPoint(S.cam.yaw, S.cam.pitch);
+$("btnClearPts").onclick = () => { const m = curMark(); if (m && m.points) mutate(() => delete m.points); };
+$("mNote").onchange = (e) => { const m = curMark(); if (m) mutate(() => (m.note = e.target.value)); };
+$("mFocus").onchange = (e) => { const m = curMark(); if (m) mutate(() => (m.focus = e.target.value)); };
+$("mStart").onchange = (e) => { const m = curMark(), v = +e.target.value; if (!m || !(v >= 0 && v < m.end)) return refreshPanels(); mutate(() => (m.start = r3(v))); };
+$("mEnd").onchange = (e) => { const m = curMark(), v = +e.target.value; if (!m || !(v > m.start)) return refreshPanels(); mutate(() => (m.end = r3(v))); };
+
+$("srcPick").onchange = (e) => {
+  const i = +e.target.value; if (i === S.srcIdx) return;
+  if (curShot() && shotSrc(curShot()) !== i) { S.shot = -1; S.key = -1; }
+  S.live = true; setSource(i); refreshPanels();
+};
+
+// ---------------------------------------------------------------- play edit (all shots in order)
+function playEdit() {
+  if (!shots().length) { toast("No shots yet"); return; }
+  S.seq = { i: Math.max(0, S.shot) }; startSeq();
+}
+function startSeq() {
+  const s = shots()[S.seq.i]; if (!s) { stopSeq(); return; }
+  S.shot = S.seq.i; S.key = -1; invalidate(); S.live = false; refreshPanels();
+  const go = () => {
+    vid.pause(); vid.currentTime = s.in;
+    vid.addEventListener("seeked", () => { if (S.seq) { vid.playbackRate = rate(s); vid.play(); } }, { once: true });
+  };
+  const want = shotSrc(s);
+  if (want !== S.srcIdx) { S.srcIdx = want; vid.src = S.sources[want].proxy; S.newFrame = true; vid.addEventListener("loadedmetadata", go, { once: true }); }
+  else go();
+}
+function stopSeq() { S.seq = null; vid.pause(); vid.playbackRate = 1; }
+$("btnPlayEdit").onclick = () => (S.seq ? stopSeq() : playEdit());
+
+// ---------------------------------------------------------------- panels
+function refreshPanels() {
+  const list = $("shotList");
+  list.innerHTML = shots().map((s, i) => `
+    <div class="shot ${i === S.shot ? "sel" : ""}" data-i="${i}">
+      <div class="n">${i + 1}. ${esc(s.name)}</div>
+      <div class="m">${fmt(s.in)} - ${fmt(s.out)} &middot; ${(s.out - s.in).toFixed(1)}s &middot; ${s.keyframes.length} key${s.keyframes.length === 1 ? "" : "s"}${S.sources.length > 1 ? " &middot; " + esc(S.sources[shotSrc(s)].name) : ""}</div>
+      ${s.note ? `<div class="note">${esc(s.note)}</div>` : ""}
+    </div>`).join("") || `<div class="shot m" style="color:var(--dim)">No shots yet. Scrub the top bar of the timeline to a moment, then press N.</div>`;
+  list.querySelectorAll(".shot[data-i]").forEach((el) => (el.onclick = () => selectShot(+el.dataset.i)));
+  const s = curShot();
+  for (const id of ["fName", "fIn", "fOut", "fNote", "fSrc", "btnSetIn", "btnSetOut", "btnDupShot", "btnDelShot"]) $(id).disabled = !s;
+  for (const id of ["fSpeed", "fBlur"]) $(id).disabled = !s;
+  if (s && document.activeElement.parentElement.id !== "shotFields") {
+    $("fName").value = s.name; $("fIn").value = s.in; $("fOut").value = s.out; $("fNote").value = s.note || ""; $("fSrc").value = shotSrc(s);
+    $("fSpeed").value = s.speed ?? 1; $("fBlur").value = s.motion_blur ?? (S.proj.output && S.proj.output.motion_blur) ?? 0;
+  }
+  // marks
+  $("markList").innerHTML = marks().map((m, i) => `
+    <div class="mark ${i === S.mark ? "sel" : ""}" data-i="${i}">
+      <div class="n">${esc(m.id)} <span style="color:var(--dim); font-weight:400">${esc(m.focus || "auto")}${m.points && m.points.length ? " &middot; " + m.points.length + " pt" : ""}</span></div>
+      <div class="m">${fmt(m.start)} - ${fmt(m.end)} &middot; ${(m.end - m.start).toFixed(1)}s${S.sources.length > 1 ? " &middot; " + esc(S.sources[shotSrc(m)].name) : ""}</div>
+      ${m.note ? `<div class="m" style="color:#aab3c4">${esc(m.note)}</div>` : ""}
+    </div>`).join("") || `<div class="mark m" style="color:var(--dim)">No marks yet. Play or scrub, press M where something good starts and M again where it ends.</div>`;
+  $("markList").querySelectorAll(".mark[data-i]").forEach((el) => (el.onclick = () => selectMark(+el.dataset.i)));
+  const m = curMark();
+  for (const id of ["mNote", "mFocus", "mStart", "mEnd", "btnMarkShot", "btnDelMark", "btnClearPts"]) $(id).disabled = !m;
+  if (m && document.activeElement.parentElement.id !== "markFields") {
+    $("mNote").value = m.note || ""; $("mFocus").value = m.focus || "auto"; $("mStart").value = m.start; $("mEnd").value = m.end;
+  }
+  $("mPoints").textContent = m ? (m.points && m.points.length ? m.points.map((p) => `${fmt(p.t)} (${p.yaw.toFixed(0)}, ${p.pitch.toFixed(0)})`).join(", ") : "none") : "";
+  $("btnMark").textContent = S.pendingMark ? "End mark (M)" : "Mark (M)";
+  const raw = isRaw();
+  for (const id of ["btnKey", "btnPoint", "btnNewShot"]) $(id).disabled = raw;
+  const k = s && s.keyframes[S.key];
+  for (const id of ["kT", "kYaw", "kPitch", "kRoll", "kFov", "kDist", "kSpin", "kEase", "btnDelKey"]) $(id).disabled = !k;
+  $("keyLabel").textContent = k ? `#${S.key + 1} of ${s.keyframes.length}` : s ? `(none selected, ${s.keyframes.length} total)` : "";
+  if (k && !["kT", "kYaw", "kPitch", "kRoll", "kFov", "kDist", "kSpin"].includes(document.activeElement.id)) {
+    $("kT").value = k.t; $("kYaw").value = k.yaw; $("kPitch").value = k.pitch; $("kRoll").value = k.roll ?? 0; $("kFov").value = k.fov;
+    $("kDist").value = k.distance ?? 0; $("kSpin").value = k.spin ?? 0; $("kEase").value = k.ease || "ease";
+  } else if (!k) { for (const id of ["kT", "kYaw", "kPitch", "kRoll", "kFov", "kDist", "kSpin"]) $(id).value = ""; }
+}
+const esc = (x) => String(x).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+
+$("fName").onchange = (e) => { const s = curShot(); const v = e.target.value.trim().replace(/[^A-Za-z0-9_\-]/g, "_");
+  if (!v || shots().some((x, i) => x.name === v && i !== S.shot)) { toast("Names must be unique, letters/digits/_/-"); refreshPanels(); return; }
+  mutate(() => (s.name = v)); };
+$("fIn").onchange = (e) => { const s = curShot(), v = +e.target.value; if (v >= s.out || v < 0) return refreshPanels(); mutate(() => { const d = s.in - v; s.keyframes.forEach((k) => (k.t = r3(k.t + d))); s.in = r3(v); }); };
+$("fOut").onchange = (e) => { const s = curShot(), v = +e.target.value; if (v <= s.in) return refreshPanels(); mutate(() => (s.out = r3(v))); };
+$("fNote").onchange = (e) => { const s = curShot(); mutate(() => { if (e.target.value.trim()) s.note = e.target.value; else delete s.note; }); };
+$("fSrc").onchange = (e) => { const s = curShot(), i = +e.target.value; mutate(() => { s._src = i; if (i === S.defaultSrc) delete s.source; else s.source = S.sources[i].ref; }); setSource(i); };
+$("fSpeed").onchange = (e) => { const s = curShot(), v = +e.target.value; if (!s || !(v >= 0.05 && v <= 32)) return refreshPanels(); mutate(() => { if (v === 1) delete s.speed; else s.speed = r2(v); }); };
+$("fBlur").onchange = (e) => { const s = curShot(), v = +e.target.value; if (!s || !(v >= 0 && v <= 360)) return refreshPanels(); mutate(() => (s.motion_blur = Math.round(v))); };
+for (const [id, f] of [["kT", "t"], ["kYaw", "yaw"], ["kPitch", "pitch"], ["kRoll", "roll"], ["kFov", "fov"], ["kDist", "distance"], ["kSpin", "spin"]]) {
+  $(id).onchange = (e) => {
+    const s = curShot(), k = s && s.keyframes[S.key]; if (!k) return;
+    let v = +e.target.value; if (!isFinite(v)) return refreshPanels();
+    if (f === "fov") v = Math.max(Cam.FOV_MIN, Math.min(Cam.FOV_MAX, v));
+    if (f === "t") v = Math.max(0, Math.min(s.out - s.in, v));
+    if (f === "distance") v = Math.max(0, Math.min(1, v));
+    if (f === "spin") v = Math.round(v);
+    mutate(() => { k[f] = f === "t" ? r3(v) : r2(v); if (f === "t") { s.keyframes.sort((a, b) => a.t - b.t); S.key = s.keyframes.indexOf(k); } });
+    S.live = false;
+  };
+}
+$("kEase").onchange = (e) => { const s = curShot(), k = s && s.keyframes[S.key]; if (k) mutate(() => (k.ease = e.target.value)); };
+
+$("btnSave").onclick = save; $("btnUndo").onclick = undo; $("btnRedo").onclick = redo;
+$("btnNewShot").onclick = newShot; $("btnDupShot").onclick = dupShot; $("btnDelShot").onclick = delShot;
+$("btnSetIn").onclick = setIn; $("btnSetOut").onclick = setOut;
+$("btnKey").onclick = keyView; $("btnDelKey").onclick = deleteKey;
+$("btnPrevKey").onclick = () => jumpKey(-1); $("btnNextKey").onclick = () => jumpKey(1); $("btnPlay").onclick = togglePlay;
+
+// ---------------------------------------------------------------- render buttons
+async function render(draft) {
+  const s = curShot(); if (!s) return;
+  if (S.dirty) await save();
+  const r = await fetch("/api/render", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ shot: s.name, draft }) });
+  const d = await r.json(); if (!d.ok) { toast(d.message || "Render failed to start", 5000); return; }
+  toast(`Rendering ${s.name}${draft ? " (draft)" : ""}...`); pollRender();
+}
+async function pollRender() {
+  const d = await (await fetch("/api/render")).json();
+  const last = d.log.length ? d.log[d.log.length - 1] : "";
+  $("renderStatus").textContent = d.running ? `Rendering ${d.label}: ${last}` : d.code === 0 ? `Rendered ${d.label}` : d.code != null ? `Render failed: ${last}` : "";
+  $("btnDraft").disabled = $("btnFinal").disabled = d.running;
+  if (d.running) setTimeout(pollRender, 1000);
+}
+$("btnDraft").onclick = () => render(true); $("btnFinal").onclick = () => render(false);
+
+// ---------------------------------------------------------------- WebGL viewer
+const gl = view.getContext("webgl2", { antialias: false, preserveDrawingBuffer: true });
+const VS = `#version 300 es
+void main(){ vec2 p = vec2((gl_VertexID << 1) & 2, gl_VertexID & 2); gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0); }`;
+const FS = `#version 300 es
+precision highp float;
+uniform sampler2D src; uniform vec2 outSize; uniform mat3 R; uniform vec2 tanHalf; uniform float dist;
+uniform int raw; uniform vec2 rawScale;
+out vec4 o; const float PI = 3.14159265358979323846;
+void main(){
+  vec2 q = gl_FragCoord.xy / outSize;
+  if (raw == 1) {   // camera file shown as-is, letterboxed
+    vec2 uv = 0.5 + (vec2(q.x, 1.0 - q.y) - 0.5) * rawScale;
+    o = (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0) ? vec4(0.0, 0.0, 0.0, 1.0) : vec4(texture(src, uv).rgb, 1.0);
+    return;
+  }
+  vec2 n = q * 2.0 - 1.0;
+  vec3 d = vec3(n.x * tanHalf.x, n.y * tanHalf.y, 1.0), p;
+  if (dist <= 0.0) p = normalize(d);
+  else { float a = dot(d, d), b = -2.0 * dist * d.z, c = dist * dist - 1.0;
+         float s = (-b + sqrt(max(0.0, b * b - 4.0 * a * c))) / (2.0 * a); p = vec3(s * d.x, s * d.y, -dist + s * d.z); }
+  vec3 w = R * p;
+  float lon = atan(w.x, w.z), lat = atan(w.y, length(w.xz));
+  o = vec4(texture(src, vec2(0.5 + lon / (2.0 * PI), 0.5 - lat / PI)).rgb, 1.0);
+}`;
+function sh(type, srcTxt) { const s = gl.createShader(type); gl.shaderSource(s, srcTxt); gl.compileShader(s);
+  if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s)); return s; }
+const prog = gl.createProgram(); gl.attachShader(prog, sh(gl.VERTEX_SHADER, VS)); gl.attachShader(prog, sh(gl.FRAGMENT_SHADER, FS)); gl.linkProgram(prog);
+gl.bindVertexArray(gl.createVertexArray());
+const U = {}; for (const n of ["src", "outSize", "R", "tanHalf", "dist", "raw", "rawScale"]) U[n] = gl.getUniformLocation(prog, n);
+const tex = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D, tex);
+gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.REPEAT); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+let texReady = false;
+
+function drawView() {
+  if (vid.readyState >= 2 && S.newFrame) {
+    gl.bindTexture(gl.TEXTURE_2D, tex);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, vid);
+    texReady = true;
+  }
+  gl.viewport(0, 0, view.width, view.height);
+  if (!texReady) { gl.clearColor(0, 0, 0, 1); gl.clear(gl.COLOR_BUFFER_BIT); return; }
+  gl.useProgram(prog);
+  const c = S.cam, R = Cam.rotation(c.yaw, c.pitch, c.roll);
+  gl.uniformMatrix3fv(U.R, false, [R[0][0], R[1][0], R[2][0], R[0][1], R[1][1], R[2][1], R[0][2], R[1][2], R[2][2]]);
+  const th = Math.tan(c.fov * Math.PI / 360);
+  gl.uniform2f(U.tanHalf, th, th * outH() / outW());
+  gl.uniform2f(U.outSize, view.width, view.height);
+  gl.uniform1f(U.dist, c.distance || 0);
+  gl.uniform1i(U.raw, isRaw() ? 1 : 0);
+  if (isRaw()) {  // fit the camera frame inside the viewer
+    const va = view.width / view.height, sa = (vid.videoWidth || 2) / (vid.videoHeight || 1);
+    gl.uniform2f(U.rawScale, va > sa ? va / sa : 1, va > sa ? 1 : sa / va);
+  }
+  gl.uniform1i(U.src, 0);
+  gl.drawArrays(gl.TRIANGLES, 0, 3);
+}
+
+function layout() {
+  if (!S.proj) return;
+  const st = $("stage"), pad = 16;
+  const aw = st.clientWidth - pad * 2, ah = st.clientHeight - pad * 2, a = outW() / outH();
+  let w = aw, h = aw / a; if (h > ah) { h = ah; w = ah * a; }
+  w = Math.max(64, Math.floor(w)); h = Math.max(36, Math.floor(h));
+  view.style.width = w + "px"; view.style.height = h + "px";
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  view.width = Math.min(outW(), Math.round(w * dpr)); view.height = Math.round(view.width / a);
+  const ov = $("overlay"); ov.setAttribute("width", w); ov.setAttribute("height", h);
+  ov.style.width = w + "px"; ov.style.height = h + "px";
+  ov.innerHTML = S.thirds ? [1, 2].map((i) => `<line x1="${w * i / 3}" y1="0" x2="${w * i / 3}" y2="${h}" stroke="rgba(255,255,255,.25)"/><line x1="0" y1="${h * i / 3}" x2="${w}" y2="${h * i / 3}" stroke="rgba(255,255,255,.25)"/>`).join("") +
+    `<line x1="${w / 2 - 8}" y1="${h / 2}" x2="${w / 2 + 8}" y2="${h / 2}" stroke="rgba(255,255,255,.5)"/><line x1="${w / 2}" y1="${h / 2 - 8}" x2="${w / 2}" y2="${h / 2 + 8}" stroke="rgba(255,255,255,.5)"/>` : "";
+  tl.width = tl.clientWidth * dpr; tl.height = tl.clientHeight * dpr;
+}
+window.addEventListener("resize", layout);
+
+// view interaction
+let drag = null;
+view.addEventListener("pointerdown", (e) => { view.setPointerCapture(e.pointerId); drag = { x: e.clientX, y: e.clientY }; view.classList.add("drag"); });
+view.addEventListener("pointermove", (e) => {
+  if (!drag) return;
+  const dx = e.clientX - drag.x, dy = e.clientY - drag.y; drag = { x: e.clientX, y: e.clientY };
+  const degPerPx = S.cam.fov / view.clientWidth;
+  aim({ yaw: Cam.wrap180(S.cam.yaw - dx * degPerPx), pitch: Math.max(-90, Math.min(90, S.cam.pitch + dy * degPerPx)) });
+});
+view.addEventListener("pointerup", () => { drag = null; view.classList.remove("drag"); });
+view.addEventListener("wheel", (e) => {
+  e.preventDefault();
+  if (e.shiftKey) aim({ distance: Math.max(0, Math.min(1, (S.cam.distance || 0) + (e.deltaY || e.deltaX) * 0.0015)) });
+  else aim({ fov: Math.max(Cam.FOV_MIN, Math.min(Cam.FOV_MAX, S.cam.fov * Math.exp(e.deltaY * 0.0012))) });
+}, { passive: false });
+view.addEventListener("dblclick", (e) => {
+  const b = view.getBoundingClientRect(), nx = (e.clientX - b.left) / b.width * 2 - 1, ny = 1 - (e.clientY - b.top) / b.height * 2;
+  const ll = Cam.pixelToLonLat(S.cam, outW() / outH(), nx, ny); aim({ yaw: ll.lon, pitch: ll.lat });
+});
+function aim(changes) { if (isRaw()) return; if (S.seq) stopSeq(); vid.pause(); Object.assign(S.cam, changes); S.live = true; }
+
+// ---------------------------------------------------------------- minimap
+const mctx = mini.getContext("2d"), mframe = document.createElement("canvas");
+mframe.width = mini.width; mframe.height = mini.height; const mfctx = mframe.getContext("2d");
+function lonlatToMini(lon, lat) { return [(lon / 360 + 0.5) * mini.width, (0.5 - lat / 180) * mini.height]; }
+function drawMini() {
+  const W = mini.width, H = mini.height;
+  if (vid.readyState >= 2 && S.newFrame) mfctx.drawImage(vid, 0, 0, W, H);
+  mctx.drawImage(mframe, 0, 0);
+  if (isRaw()) { mctx.fillStyle = "rgba(0,0,0,.6)"; mctx.fillRect(0, H - 22, W, 22); mctx.fillStyle = "#ffb020";
+    mctx.font = "bold 13px sans-serif"; mctx.textAlign = "left"; mctx.fillText("raw camera file: mark only", 8, H - 7); return; }
+  mctx.strokeStyle = "rgba(255,255,255,.18)"; mctx.lineWidth = 1;
+  for (let lon = -150; lon <= 150; lon += 30) { const [x] = lonlatToMini(lon, 0); mctx.beginPath(); mctx.moveTo(x, 0); mctx.lineTo(x, H); mctx.stroke(); }
+  const [, y0] = lonlatToMini(0, 0); mctx.beginPath(); mctx.moveTo(0, y0); mctx.lineTo(W, y0); mctx.stroke();
+  // keyframe aim points
+  const s = curShot();
+  if (s) s.keyframes.forEach((k, i) => {
+    const [x, y] = lonlatToMini(Cam.wrap180(k.yaw), k.pitch);
+    mctx.fillStyle = i === S.key ? "#ffffff" : "#4fc3f7"; mctx.beginPath(); mctx.arc(x, y, 5, 0, 7); mctx.fill();
+    mctx.fillStyle = "#000"; mctx.font = "bold 10px sans-serif"; mctx.textAlign = "center"; mctx.fillText(String(i + 1), x, y + 3.5);
+  });
+  // focus points of the selected mark (bright when near the playhead)
+  const m = curMark();
+  if (m && m.points && shotSrc(m) === S.srcIdx) m.points.forEach((p) => {
+    const [x, y] = lonlatToMini(p.yaw, p.pitch), near = Math.abs(p.t - vid.currentTime) < 0.6;
+    mctx.strokeStyle = near ? "#58d68d" : "rgba(88,214,141,.45)"; mctx.lineWidth = 2;
+    mctx.beginPath(); mctx.arc(x, y, near ? 8 : 5, 0, 7); mctx.stroke();
+  });
+  // current view footprint
+  const a = outW() / outH(), pts = [], N = 24;
+  for (let i = 0; i < N; i++) pts.push([-1 + 2 * i / N, 1]);
+  for (let i = 0; i < N; i++) pts.push([1, 1 - 2 * i / N]);
+  for (let i = 0; i < N; i++) pts.push([1 - 2 * i / N, -1]);
+  for (let i = 0; i <= N; i++) pts.push([-1, -1 + 2 * i / N]);
+  mctx.strokeStyle = S.live ? "#ffb020" : "#4fc3f7"; mctx.lineWidth = 2; mctx.beginPath();
+  let px = null;
+  for (const [nx, ny] of pts) {
+    const ll = Cam.pixelToLonLat(S.cam, a, nx, ny), [x, y] = lonlatToMini(ll.lon, ll.lat);
+    if (px === null || Math.abs(x - px) > W / 2) mctx.moveTo(x, y); else mctx.lineTo(x, y);
+    px = x;
+  }
+  mctx.stroke();
+  const [cx, cy] = lonlatToMini(S.cam.yaw, S.cam.pitch);
+  mctx.fillStyle = mctx.strokeStyle; mctx.beginPath(); mctx.arc(cx, cy, 3, 0, 7); mctx.fill();
+}
+let miniDrag = false;
+function miniAim(e) {
+  const b = mini.getBoundingClientRect();
+  const lon = ((e.clientX - b.left) / b.width - 0.5) * 360, lat = (0.5 - (e.clientY - b.top) / b.height) * 180;
+  aim({ yaw: Cam.wrap180(lon), pitch: Math.max(-89, Math.min(89, lat)) });
+}
+mini.addEventListener("pointerdown", (e) => {
+  if (e.altKey) {  // Alt+click: pin a focus point for the mark under the playhead
+    const b = mini.getBoundingClientRect();
+    addPoint(((e.clientX - b.left) / b.width - 0.5) * 360, (0.5 - (e.clientY - b.top) / b.height) * 180);
+    return;
+  }
+  mini.setPointerCapture(e.pointerId); miniDrag = true; miniAim(e);
+});
+mini.addEventListener("pointermove", (e) => { if (miniDrag) miniAim(e); });
+mini.addEventListener("pointerup", () => (miniDrag = false));
+
+// ---------------------------------------------------------------- timeline
+const tctx = tl.getContext("2d"); const TOP = 22; let tlDrag = null;
+function shotX(t, s) { return ((t - s.in) / (s.out - s.in)) * tl.width; }
+function drawTimeline() {
+  const W = tl.width, H = tl.height, dpr = W / tl.clientWidth, d = duration() || 1, s = curShot();
+  tctx.clearRect(0, 0, W, H);
+  // top lane: whole source
+  tctx.fillStyle = "#171b22"; tctx.fillRect(0, 0, W, TOP * dpr);
+  marks().forEach((m, i) => {
+    if (shotSrc(m) !== S.srcIdx) return;
+    tctx.fillStyle = i === S.mark ? "rgba(88,214,141,.55)" : "rgba(88,214,141,.28)";
+    tctx.fillRect(m.start / d * W, 0, Math.max(2, (m.end - m.start) / d * W), TOP * dpr);
+  });
+  if (S.pendingMark && S.pendingMark.src === S.srcIdx) {
+    const a = Math.min(S.pendingMark.t, vid.currentTime), b = Math.max(S.pendingMark.t, vid.currentTime);
+    tctx.fillStyle = "rgba(88,214,141,.5)"; tctx.fillRect(a / d * W, 0, Math.max(2, (b - a) / d * W), TOP * dpr);
+  }
+  shots().forEach((x, i) => {
+    if (shotSrc(x) !== S.srcIdx) return;
+    tctx.fillStyle = i === S.shot ? "rgba(255,176,32,.75)" : "rgba(120,140,170,.45)";
+    tctx.fillRect(x.in / d * W, 6 * dpr, Math.max(2, (x.out - x.in) / d * W), (TOP - 12) * dpr);
+  });
+  tctx.fillStyle = "#fff"; tctx.fillRect(vid.currentTime / d * W - dpr, 0, 2 * dpr, TOP * dpr);
+  tctx.fillStyle = "#8b93a3"; tctx.font = `${10 * dpr}px sans-serif`; tctx.textAlign = "right";
+  tctx.fillText(`${fmt(vid.currentTime)} / ${fmt(d)}`, W - 6 * dpr, 14 * dpr);
+  // shot lane
+  const y0 = (TOP + 4) * dpr, h = H - y0;
+  tctx.fillStyle = "#11141a"; tctx.fillRect(0, y0, W, h);
+  if (!s) { tctx.fillStyle = "#8b93a3"; tctx.textAlign = "left"; tctx.fillText("No shot selected", 8 * dpr, y0 + 20 * dpr); return; }
+  const len = s.out - s.in, stepS = len > 60 ? 10 : len > 20 ? 5 : len > 6 ? 1 : 0.5;
+  tctx.strokeStyle = "#252b35"; tctx.fillStyle = "#6c7486"; tctx.textAlign = "left"; tctx.lineWidth = 1;
+  for (let t = 0; t <= len + 1e-6; t += stepS) {
+    const x = (t / len) * W; tctx.beginPath(); tctx.moveTo(x, y0); tctx.lineTo(x, H); tctx.stroke();
+    tctx.fillText(`+${t.toFixed(stepS < 1 ? 1 : 0)}s`, x + 3 * dpr, y0 + 12 * dpr);
+  }
+  // camera path strip: unwrapped yaw as a line, scaled to the lane
+  const ks = keys();
+  if (ks.length > 1) {
+    const ys = []; let prev = null;
+    for (let i = 0; i <= 200; i++) { const c = Cam.sample(ks, len * i / 200); prev = prev === null ? c.yaw : prev + Cam.wrap180(c.yaw - prev); ys.push(prev); }
+    const lo = Math.min(...ys), hi = Math.max(...ys), mid = (lo + hi) / 2, span = Math.max(60, hi - lo);
+    tctx.strokeStyle = "rgba(79,195,247,.55)"; tctx.lineWidth = 1.5 * dpr; tctx.beginPath();
+    ys.forEach((v, i) => { const x = (i / 200) * W, y = y0 + 18 * dpr + (h - 30 * dpr) * (0.5 - (v - mid) / span); i ? tctx.lineTo(x, y) : tctx.moveTo(x, y); });
+    tctx.stroke(); tctx.lineWidth = 1;
+    tctx.fillStyle = "rgba(79,195,247,.8)"; tctx.textAlign = "left"; tctx.fillText("yaw path", 4 * dpr, H - 5 * dpr);
+  }
+  s.keyframes.forEach((k, i) => {
+    const x = (k.t / len) * W, y = y0 + h * 0.62, r = 7 * dpr, out = k.t < -1e-6 || k.t > len + 1e-6;
+    tctx.fillStyle = out ? "#ff5a5a" : i === S.key ? "#ffffff" : "#4fc3f7";
+    tctx.beginPath(); tctx.moveTo(x, y - r); tctx.lineTo(x + r, y); tctx.lineTo(x, y + r); tctx.lineTo(x - r, y); tctx.closePath(); tctx.fill();
+  });
+  const px = shotX(vid.currentTime, s);
+  tctx.fillStyle = "#ffb020"; tctx.fillRect(px - dpr, y0, 2 * dpr, h);
+  tctx.fillStyle = "#e7e9ee"; tctx.textAlign = "right";
+  tctx.fillText(`${s.name}  +${relT().toFixed(2)}s  (frame ${Math.round(relT() * fps())})`, W - 6 * dpr, y0 + 12 * dpr);
+}
+function tlEvent(e) {
+  const b = tl.getBoundingClientRect(), x = (e.clientX - b.left) / b.width, y = e.clientY - b.top, s = curShot();
+  return { x, y, s };
+}
+tl.addEventListener("pointerdown", (e) => {
+  tl.setPointerCapture(e.pointerId); vid.pause();
+  const { x, y, s } = tlEvent(e);
+  if (y < TOP) { tlDrag = { mode: "src" }; seek(x * duration()); return; }
+  if (!s) return;
+  const len = s.out - s.in, b = tl.getBoundingClientRect();
+  const hit = s.keyframes.findIndex((k) => Math.abs((k.t / len) * b.width - x * b.width) < 8);
+  if (hit >= 0) { selectKey(hit); tlDrag = { mode: "key", k: s.keyframes[hit], snap: snapshot(), moved: false }; return; }
+  tlDrag = { mode: "shot" }; seek(s.in + x * len);
+});
+tl.addEventListener("pointermove", (e) => {
+  if (!tlDrag) return;
+  const { x, s } = tlEvent(e);
+  if (tlDrag.mode === "src") seek(Math.max(0, Math.min(1, x)) * duration());
+  else if (tlDrag.mode === "shot" && s) seek(s.in + Math.max(0, Math.min(1, x)) * (s.out - s.in));
+  else if (tlDrag.mode === "key" && s) {
+    const len = s.out - s.in, t = Math.round(Math.max(0, Math.min(1, x)) * len * fps()) / fps();
+    if (!tlDrag.moved) { S.undo.push(tlDrag.snap); S.redo = []; tlDrag.moved = true; }
+    tlDrag.k.t = r3(t); s.keyframes.sort((a, b) => a.t - b.t); S.key = s.keyframes.indexOf(tlDrag.k);
+    invalidate(); setDirty(true); seek(s.in + t); refreshPanels();
+  }
+});
+tl.addEventListener("pointerup", () => (tlDrag = null));
+
+// ---------------------------------------------------------------- keyboard
+document.addEventListener("keydown", (e) => {
+  const typing = ["INPUT", "TEXTAREA", "SELECT"].includes(document.activeElement.tagName);
+  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s") { e.preventDefault(); save(); return; }
+  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "z") { if (typing) return; e.preventDefault(); e.shiftKey ? redo() : undo(); return; }
+  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "y") { if (typing) return; e.preventDefault(); redo(); return; }
+  if (typing) { if (e.key === "Escape") document.activeElement.blur(); return; }
+  const k = e.key;
+  if (k === " " && e.shiftKey) { e.preventDefault(); S.seq ? stopSeq() : playEdit(); }
+  else if (k === " ") { e.preventDefault(); togglePlay(); }
+  else if (k === "Escape") { if (S.seq) stopSeq(); S.pendingMark = null; refreshPanels(); }
+  else if (k === "m" || k === "M") { e.preventDefault(); markKey(); refreshPanels(); }
+  else if (k === "p" || k === "P") addPoint(S.cam.yaw, S.cam.pitch);
+  else if (k === "ArrowRight") { e.preventDefault(); e.shiftKey ? (vid.pause(), seek(vid.currentTime + 1)) : step(1); }
+  else if (k === "ArrowLeft") { e.preventDefault(); e.shiftKey ? (vid.pause(), seek(vid.currentTime - 1)) : step(-1); }
+  else if (k === "k" || k === "K") keyView();
+  else if (k === "Delete" || k === "Backspace") deleteKey();
+  else if (k === "[") jumpKey(-1);
+  else if (k === "]") jumpKey(1);
+  else if (k === "q" || k === "Q") aim({ roll: S.cam.roll - (e.shiftKey ? 5 : 1) });
+  else if (k === "e" || k === "E") aim({ roll: S.cam.roll + (e.shiftKey ? 5 : 1) });
+  else if (k === "r" || k === "R") aim({ roll: 0 });
+  else if (k === "i" || k === "I") setIn();
+  else if (k === "o" || k === "O") setOut();
+  else if (k === "n" || k === "N") newShot();
+  else if (k === "g" || k === "G") { S.thirds = !S.thirds; layout(); }
+  else if (k === "l" || k === "L") { S.loop = !S.loop; toast("Loop " + (S.loop ? "on" : "off")); }
+  else if (k === "Home") { const s = curShot(); if (s) seek(s.in); }
+  else if (k === "End") { const s = curShot(); if (s) seek(s.out - 1 / fps()); }
+});
+window.addEventListener("beforeunload", (e) => { if (S.dirty) { e.preventDefault(); e.returnValue = ""; } });
+
+// ---------------------------------------------------------------- main loop
+if ("requestVideoFrameCallback" in HTMLVideoElement.prototype) {
+  const onFrame = () => { S.newFrame = true; vid.requestVideoFrameCallback(onFrame); };
+  vid.requestVideoFrameCallback(onFrame);
+} else {
+  setInterval(() => (S.newFrame = true), 16);
+}
+for (const ev of ["seeked", "loadeddata", "canplay"]) vid.addEventListener(ev, () => (S.newFrame = true));
+
+function tick() {
+  requestAnimationFrame(tick);
+  if (!S.proj) return;
+  const s = curShot();
+  if (S.seq) {
+    if (s && !vid.paused && vid.currentTime >= s.out - 0.5 / fps()) { S.seq.i++; if (S.seq.i >= shots().length) stopSeq(); else startSeq(); }
+  } else if (s && !vid.paused && vid.currentTime >= s.out - 0.5 / fps()) {
+    if (S.loop) seek(s.in); else { vid.pause(); seek(s.out - 1 / fps()); }
+  }
+  if (!vid.paused) S.newFrame = true;
+  else if (s && !drag && !tlDrag) { const ki = keyAtPlayhead(); if (ki >= 0 && ki !== S.key) { S.key = ki; refreshPanels(); } }
+  if (s && !S.live && keys().length) S.cam = Cam.sample(keys(), relT());
+  drawView(); drawMini(); drawTimeline();
+  S.newFrame = false;
+  const c = S.cam, ki = keyAtPlayhead();
+  $("hud").innerHTML = isRaw()
+    ? `<span class="live">RAW camera file</span> &middot; scrub and press M to mark the good parts`
+    : `yaw ${c.yaw.toFixed(1)} &nbsp;pitch ${c.pitch.toFixed(1)} &nbsp;roll ${c.roll.toFixed(1)} &nbsp;fov ${c.fov.toFixed(1)}` +
+      `${c.distance > 0.005 ? " &nbsp;planet " + c.distance.toFixed(2) : ""}<br>` +
+      (S.seq ? `<span class="keyed">PLAY EDIT &middot; shot ${S.seq.i + 1} of ${shots().length}${s && (s.speed || 1) !== 1 ? " &middot; " + s.speed + "x" : ""}</span>`
+       : S.live ? `<span class="live">LIVE view${s ? " &middot; press K to key it" : ""}</span>` : `<span class="keyed">following keys${ki >= 0 ? " &middot; on key " + (ki + 1) : ""}</span>`) +
+      ` &middot; ${outW()}x${outH()}` + (S.pendingMark ? ` &middot; <span style="color:#58d68d">marking from ${fmt(S.pendingMark.t)}</span>` : "");
+  $("btnPlay").textContent = vid.paused ? "Play shot" : "Pause";
+  $("btnPlayEdit").innerHTML = S.seq ? "&#9632; Stop edit" : "&#9654; Play edit";
+  if (+$("srcPick").value !== S.srcIdx && S.srcIdx >= 0) $("srcPick").value = S.srcIdx;
+  $("empty").textContent = S.sources.length ? "" : "This project has no source. Add \"source\": \"path/to/360.mp4\" to the JSON.";
+}
+
+(async () => {
+  await load(false); layout(); refreshPanels(); pollRender(); tick();
+  new ResizeObserver(layout).observe($("stage"));
+})();
+</script>
+</body>
+</html>
