@@ -1,0 +1,10 @@
+[package]
+name = "reframer"
+edition.workspace = true
+version.workspace = true
+description = "Watch Insta360 footage in real time, mark the moments, export multi-angle 4K clips"
+
+[dependencies]
+qmetaobject = { version = "0.2.10", default-features = false, features = ["log"] }
+qttypes = { version = "0.2.12", default-features = false, features = ["required", "qtquick", "qtquickcontrols2"] }
+ffmpeg-next = { version = "9.1.0", default-features = false, features = ["codec", "format", "software-scaling"] }

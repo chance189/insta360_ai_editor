@@ -1,0 +1,10 @@
+# Build dependencies live inside the project (tools/, gitignored), so nothing system-wide is needed
+# beyond Rust, Visual Studio C++ and LLVM. Paths are relative to reframer-rs/.
+[env]
+QMAKE = { value = "../tools/qt/6.8.3/msvc2022_64/bin/qmake.exe", relative = true }
+FFMPEG_DIR = { value = "../tools/ffmpeg-shared", relative = true }
+# MSVC-compatible libclang for bindgen (not the MSYS2/MinGW clang that may come first on PATH)
+LIBCLANG_PATH = "C:/Program Files/LLVM/bin"
+# bindgen asks the `clang` executable for system headers; without this it finds the MSYS2 one on PATH
+CLANG_PATH = "C:/Program Files/LLVM/bin/clang.exe"
+BINDGEN_EXTRA_CLANG_ARGS = "--target=x86_64-pc-windows-msvc"

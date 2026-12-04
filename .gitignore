@@ -38,3 +38,11 @@ desktop.ini
 /media/
 /_selftest/
 /tools/reframer/sdk_build/
+
+# Build dependencies downloaded into tools/ (Qt SDK, FFmpeg dev libs, downloader venv)
+/tools/qt/
+/tools/ffmpeg-shared/
+/tools/.aqt-venv/
+/tools/_dl/
+aqtinstall.log
+/reframer-rs/target/
