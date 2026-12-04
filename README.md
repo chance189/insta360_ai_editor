@@ -56,7 +56,15 @@ Results are cached next to the recording in `analysis/`, so reopening a recordin
 Put a few clear, front-facing photos of each regular in `people/<name>/`, for example
 `people/Chance/1.jpg` and `people/Dad/1.jpg` (JPEG, PNG or iPhone HEIC; 3-5 photos each,
 different lighting helps). HEIC photos are decoded with the bundled FFmpeg into `people/.cache/`;
-the originals are never changed. The folder name is the label. Then run Find people & animals again; it notices new or
+the originals are never changed. Photos may include other people or pets: in each photo the app
+uses the face that matches that person's other photos, and lists any photo it couldn't use.
+
+Faces are first checked in the LRV during the scan. Afterwards, for each person track, up to 5 of
+its best sightings near a keyframe are checked again in the full-quality `.insv` (about 4x the
+detail; one frame of one lens per check, about 1 minute per 30 minutes of footage). A person counts
+as a regular when at least a third of their faces are confident matches (similarity >= 0.363 and
+at least 0.05 above the next enrolled person). `REFRAMER_DEBUG_FULLFACES=<folder>` saves every
+full-quality face crop named with its scores, for checking by eye. The folder name is the label. Then run Find people & animals again; it notices new or
 changed photos by itself.
 
 The photos and the face signatures made from them (`people/.faces.json`) stay on this computer:

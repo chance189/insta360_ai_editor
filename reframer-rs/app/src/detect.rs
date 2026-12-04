@@ -23,7 +23,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 pub const DETECTOR: &str = "Roboflow/rf-detr-small@3bdc465063270f99769da5a1b4c00c68bd2d439d";
-const VERSION: u32 = 2;
+const VERSION: u32 = 6;
 const SAMPLE_FPS: f64 = 1.0;
 const DET_FOV: f64 = 80.0;
 const DET_YAWS: [f64; 6] = [0.0, 60.0, 120.0, 180.0, 240.0, 300.0];
@@ -54,6 +54,9 @@ pub struct Event {
     pub lat: f64,
     pub score: f32,
     pub faces_seen: usize,
+    /// faces checked in full quality from the .insv (0 when there's no .insv or nobody enrolled)
+    #[serde(default)]
+    pub faces_full: usize,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -81,6 +84,7 @@ pub fn load_cached(lrv: &Path) -> Option<Vec<Event>> {
 /// Changes when photos are added or removed, so results are recomputed with the new faces.
 fn people_fingerprint() -> String {
     let mut h = Sha256::new();
+    h.update(b"enrol-2"); // how faces are picked from the photos
     for (name, files) in people_photos() {
         h.update(name.as_bytes());
         for f in files {
@@ -183,11 +187,26 @@ struct View {
 
 impl View {
     fn new(yaw: f64, pitch: f64, fov: f64, size: usize) -> View {
+        View::rolled(yaw, pitch, 0.0, fov, size)
+    }
+    /// With roll (degrees, positive tips the top of the picture right): R = Ry * Rx * Rz as in camera.py.
+    fn rolled(yaw: f64, pitch: f64, roll: f64, fov: f64, size: usize) -> View {
         let (cy, sy) = (yaw.to_radians().cos(), yaw.to_radians().sin());
         let (cp, sp) = (pitch.to_radians().cos(), pitch.to_radians().sin());
-        // Ry * Rx
-        let r = [[cy, sy * sp, sy * cp], [0.0, cp, sp], [-sy, cy * sp, cy * cp]];
-        View { r, th: (fov.to_radians() / 2.0).tan(), size, fov }
+        let (cr, sr) = (roll.to_radians().cos(), roll.to_radians().sin());
+        let ry = [[cy, 0.0, sy], [0.0, 1.0, 0.0], [-sy, 0.0, cy]];
+        let rx = [[1.0, 0.0, 0.0], [0.0, cp, sp], [0.0, -sp, cp]];
+        let rz = [[cr, sr, 0.0], [-sr, cr, 0.0], [0.0, 0.0, 1.0]];
+        let mul = |a: [[f64; 3]; 3], b: [[f64; 3]; 3]| {
+            let mut m = [[0.0; 3]; 3];
+            for i in 0..3 {
+                for j in 0..3 {
+                    m[i][j] = (0..3).map(|k| a[i][k] * b[k][j]).sum();
+                }
+            }
+            m
+        };
+        View { r: mul(ry, mul(rx, rz)), th: (fov.to_radians() / 2.0).tan(), size, fov }
     }
     /// pixel (x right, y down, in pixels of this view) -> lens-frame direction
     fn dir(&self, px: f64, py: f64) -> [f64; 3] {
@@ -454,7 +473,8 @@ fn enrolled(faces: &mut Faces, progress: &dyn Fn(f64, String)) -> Result<Vec<(St
     let mut out = Vec::new();
     let mut summary = Vec::new();
     for (name, files) in photos {
-        let mut usable = 0;
+        // every face in every photo; which one is this person is decided below
+        let mut per_photo: Vec<(String, Vec<Vec<f32>>)> = Vec::new();
         for f in &files {
             progress(0.0, format!("Learning {name}'s face from {}...", f.file_name().unwrap().to_string_lossy()));
             let Some(img) = open_photo(f, &dir) else { continue };
@@ -470,13 +490,50 @@ fn enrolled(faces: &mut Faces, progress: &dyn Fn(f64, String)) -> Result<Vec<(St
                     canvas[(y * 640 + x) * 3..(y * 640 + x) * 3 + 3].copy_from_slice(&p.0);
                 }
             }
-            let found = faces.detect(&canvas)?;
-            if let Some(best) = found.iter().max_by(|a, b| a.area.partial_cmp(&b.area).unwrap()) {
-                out.push((name.clone(), faces.embed(&canvas, 640, 640, &best.kps)?));
-                usable += 1;
+            let mut sigs = Vec::new();
+            for fc in faces.detect(&canvas)? {
+                sigs.push(faces.embed(&canvas, 640, 640, &fc.kps)?);
+            }
+            if !sigs.is_empty() {
+                per_photo.push((f.file_name().unwrap().to_string_lossy().to_string(), sigs));
             }
         }
-        summary.push(format!("{name}: {usable} of {} photos usable", files.len()));
+        // Photos can hold other faces too (Zulu in his arms, a friend). Start from the photos with
+        // exactly one face, then in each photo take the face most like this person's average face
+        // and drop the photo if none of its faces is.
+        let dot = |a: &[f32], b: &[f32]| a.iter().zip(b).map(|(x, y)| x * y).sum::<f32>();
+        let mean = |v: &[&Vec<f32>]| {
+            let mut m = vec![0f32; v.first().map(|x| x.len()).unwrap_or(0)];
+            for e in v {
+                for (a, b) in m.iter_mut().zip(e.iter()) {
+                    *a += b;
+                }
+            }
+            let n = dot(&m, &m).sqrt().max(1e-6);
+            m.iter().map(|x| x / n).collect::<Vec<f32>>()
+        };
+        let singles: Vec<&Vec<f32>> = per_photo.iter().filter(|p| p.1.len() == 1).map(|p| &p.1[0]).collect();
+        let seed: Vec<&Vec<f32>> = if singles.is_empty() { per_photo.iter().map(|p| &p.1[0]).collect() } else { singles };
+        let mut centre = mean(&seed);
+        let mut chosen: Vec<(String, Vec<f32>)> = Vec::new();
+        for _ in 0..2 {
+            chosen = per_photo.iter().filter_map(|(file, sigs)| {
+                let best = sigs.iter().max_by(|a, b| dot(a, &centre).partial_cmp(&dot(b, &centre)).unwrap())?;
+                (dot(best, &centre) >= SAME_FACE).then(|| (file.clone(), best.clone()))
+            }).collect();
+            if chosen.is_empty() {
+                break;
+            }
+            centre = mean(&chosen.iter().map(|c| &c.1).collect::<Vec<_>>());
+        }
+        let dropped: Vec<&str> = per_photo.iter().map(|p| p.0.as_str()).filter(|f| !chosen.iter().any(|c| c.0 == *f)).collect();
+        let usable = chosen.len();
+        out.extend(chosen.into_iter().map(|c| (name.clone(), c.1)));
+        let mut line = format!("{name}: {usable} of {} photos usable", files.len());
+        if !dropped.is_empty() {
+            line += &format!(" (not used: {})", dropped.join(", "));
+        }
+        summary.push(line);
     }
     progress(0.0, summary.join("; "));
     eprintln!("  enrolled: {}", summary.join("; "));
@@ -521,7 +578,19 @@ struct Track {
     kind: &'static str,
     labels: HashMap<String, usize>,
     pts: Vec<(f64, (f64, f64), f64, f32)>, // t, (lon, lat), size deg, score
-    names: HashMap<String, usize>,          // face votes; "" = a face nobody enrolled matches
+    names: HashMap<String, usize>,          // face votes from the LRV; "" = a face nobody enrolled matches
+    heads: Vec<Head>,                       // where the head views pointed, for the full-quality check
+    full: HashMap<String, usize>,           // face votes from the full-quality .insv
+}
+
+#[derive(Clone, Copy)]
+struct Head {
+    t: f64,
+    lon: f64,
+    lat: f64,
+    fov: f64,
+    size: f64,
+    face_in_lrv: bool,
 }
 
 impl Track {
@@ -539,6 +608,7 @@ struct Obs {
     size: f64,
     score: f32,
     name: Option<String>, // Some("") unknown face, Some(name) known face, None no face
+    head: Option<Head>,
 }
 
 fn link(tracks: &mut Vec<Track>, obs: Vec<Obs>) {
@@ -565,7 +635,7 @@ fn link(tracks: &mut Vec<Track>, obs: Vec<Obs>) {
         let i = match best {
             Some((i, _)) => i,
             None => {
-                tracks.push(Track { kind: o.kind, labels: HashMap::new(), pts: vec![], names: HashMap::new() });
+                tracks.push(Track { kind: o.kind, labels: HashMap::new(), pts: vec![], names: HashMap::new(), heads: vec![], full: HashMap::new() });
                 used.push(false);
                 tracks.len() - 1
             }
@@ -575,6 +645,9 @@ fn link(tracks: &mut Vec<Track>, obs: Vec<Obs>) {
         *tr.labels.entry(o.label.clone()).or_default() += 1;
         if let Some(n) = o.name {
             *tr.names.entry(n).or_default() += 1;
+        }
+        if let Some(h) = o.head {
+            tr.heads.push(h);
         }
         tr.pts.push((o.t, o.at, o.size, o.score));
     }
@@ -607,9 +680,16 @@ fn to_events(tracks: Vec<Track>) -> Vec<Event> {
         .map(|t| {
             let best = t.pts.iter().max_by(|a, b| a.3.partial_cmp(&b.3).unwrap()).unwrap();
             let faces_seen: usize = t.names.values().sum();
-            // a regular when their enrolled face was recognised more often than not
-            let known = t.names.iter().filter(|(n, _)| !n.is_empty()).max_by_key(|(_, c)| **c)
-                .filter(|(_, c)| **c * 2 > faces_seen && **c >= 1).map(|(n, _)| n.clone());
+            let faces_full: usize = t.full.values().sum();
+            // A regular when a third of the faces seen are confident matches (>= 0.363) to an enrolled
+            // person. Checked on footage: the rest of a regular's faces are the same person at hard
+            // angles (from below, profile, sunglasses) scoring just under the threshold, while a
+            // stranger rarely makes even one confident match. Full-quality checks from the .insv
+            // decide when there are any, the LRV otherwise.
+            let votes = if faces_full > 0 { &t.full } else { &t.names };
+            let total = if faces_full > 0 { faces_full } else { faces_seen };
+            let known = votes.iter().filter(|(n, _)| !n.is_empty()).max_by_key(|(_, c)| **c)
+                .filter(|(_, c)| **c * 3 >= total && **c >= 1).map(|(n, _)| n.clone());
             // the pet riding along: most of the track sits at the pet's spot
             let riding = t.kind == "animal"
                 && pet.map(|ps| t.pts.iter().filter(|p| ang_dist(p.1, ps) < 25.0).count() * 10 >= t.pts.len() * 6).unwrap_or(false);
@@ -636,6 +716,7 @@ fn to_events(tracks: Vec<Track>) -> Vec<Event> {
                 lat: best.1 .1,
                 score: best.3,
                 faces_seen,
+                faces_full,
             }
         })
         .collect();
@@ -739,16 +820,20 @@ pub fn scan(lrv: &Path, progress: &dyn Fn(f64, String), cancel: &AtomicBool) -> 
                 let size = (d.y1 - d.y0) / view.size as f64 * view.fov;
                 let at = lonlat(centre);
                 // the same subject seen by two overlapping views: keep the stronger detection
-                if let Some(o) = obs.iter_mut().find(|o| o.kind == d.kind && ang_dist(o.at, at) < 0.5 * o.size.max(size)) {
-                    if d.score <= o.score {
-                        continue;
+                let fresh = Obs { kind: d.kind, label: d.label.clone(), t, at, size, score: d.score, name: None, head: None };
+                let oi = match obs.iter().position(|o| o.kind == d.kind && ang_dist(o.at, at) < 0.5 * o.size.max(size)) {
+                    Some(i) if d.score <= obs[i].score => continue,
+                    Some(i) => {
+                        obs[i] = fresh;
+                        i
                     }
-                    *o = Obs { kind: d.kind, label: d.label.clone(), t, at, size, score: d.score, name: None };
-                } else {
-                    obs.push(Obs { kind: d.kind, label: d.label.clone(), t, at, size, score: d.score, name: None });
-                }
+                    None => {
+                        obs.push(fresh);
+                        obs.len() - 1
+                    }
+                };
                 // faces: a sharp view of the head of people big enough to have a usable face
-                let ob = obs.last_mut().unwrap();
+                let ob = &mut obs[oi];
                 if d.kind == "person" && size >= MIN_FACE_PERSON_DEG && ob.name.is_none() {
                     // The camera rides low on the stroller, so people standing next to it tower over it:
                     // their box is cut off at the top of the view and the head is above it. Then look
@@ -763,6 +848,7 @@ pub fn scan(lrv: &Path, progress: &dyn Fn(f64, String), cancel: &AtomicBool) -> 
                     let hv = View::new(hl, ha, hfov, 640);
                     let face_rgb = hv.render(&frame, None);
                     faces_tried += 1;
+                    ob.head = Some(Head { t, lon: hl, lat: ha, fov: hfov, size, face_in_lrv: false });
                     if let Some(dir) = std::env::var_os("REFRAMER_DEBUG_FACES") {
                         // diagnostic: save the head views the face detector sees
                         let n = faces.detect(&face_rgb)?.len();
@@ -788,6 +874,9 @@ pub fn scan(lrv: &Path, progress: &dyn Fn(f64, String), cancel: &AtomicBool) -> 
                             eprintln!("facescore t={t:7.1} at ({hl:+4.0},{ha:+3.0}) eyes={eye:4.0}px (~{src_eye:3.0} LRV px) det={:.2} {}",
                                       fc.score, per.iter().map(|(n, s)| format!("{n}={s:+.3}")).collect::<Vec<_>>().join(" "));
                         }
+                        if let Some(h) = ob.head.as_mut() {
+                            h.face_in_lrv = true;
+                        }
                         ob.name = Some(match best {
                             Some((n, s)) if s >= SAME_FACE => n.clone(),
                             _ => String::new(),
@@ -805,6 +894,12 @@ pub fn scan(lrv: &Path, progress: &dyn Fn(f64, String), cancel: &AtomicBool) -> 
         }
     }
     decoder.join().map_err(|_| "decoder thread failed")??;
+    let mut full_checked = 0;
+    if !known.is_empty() {
+        if let Some(insv) = insv_for(lrv) {
+            full_checked = full_quality_faces(&insv, &mut tracks, &mut faces, &known, progress, cancel)?;
+        }
+    }
     let events = to_events(tracks);
     let cache = Cache { version: VERSION, detector: DETECTOR.into(), people: people_fingerprint(), events: events.clone() };
     let p = cache_path(lrv);
@@ -812,9 +907,249 @@ pub fn scan(lrv: &Path, progress: &dyn Fn(f64, String), cancel: &AtomicBool) -> 
     let _ = std::fs::write(&p, serde_json::to_string_pretty(&cache).unwrap_or_default());
     let people = events.iter().filter(|e| e.kind == "person" && !e.known).count();
     let animals = events.iter().filter(|e| e.kind == "animal").count();
-    progress(1.0, format!("{people} people and {animals} animal events in {:.0} s ({} faces checked, {} enrolled photos)",
-                          t0.elapsed().as_secs_f64(), faces_tried, known.len()));
+    progress(1.0, format!("{people} people and {animals} animal events in {:.0} s ({} faces checked in the LRV, {} in full quality, {} enrolled photos)",
+                          t0.elapsed().as_secs_f64(), faces_tried, full_checked, known.len()));
     Ok(events)
+}
+
+// ------------------------------------------------------------------ full-quality faces (.insv)
+
+/// Lens circles of each 3840x3840 .insv lens stream (same lenses as the LRV halves).
+const INSV_FRONT: [f64; 4] = [0.4998, 0.4992, 0.5287, 0.5287];
+const INSV_BACK: [f64; 4] = [0.4991, 0.4995, 0.5291, 0.5291];
+const FULL_CHECKS_PER_TRACK: usize = 5;
+const CLEAR_MARGIN: f32 = 0.05;
+
+/// LRV_20261126_154928_01_020.lrv -> VID_20261126_154928_00_020.insv next to it.
+fn insv_for(lrv: &Path) -> Option<PathBuf> {
+    let name = lrv.file_name()?.to_string_lossy().to_string();
+    let parts: Vec<&str> = name.trim_end_matches(".lrv").split('_').collect();
+    if parts.len() < 5 {
+        return None;
+    }
+    let (date, time, clip) = (parts[1], parts[2], parts[4]);
+    std::fs::read_dir(lrv.parent()?).ok()?.filter_map(|e| e.ok()).map(|e| e.path()).find(|p| {
+        let n = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+        n.starts_with("VID_") && n.contains(&format!("{date}_{time}_")) && n.ends_with(&format!("_{clip}.insv"))
+    })
+}
+
+/// One full-resolution lens frame (P010 or NV12), copied out of the decoder.
+struct LensFrame {
+    w: usize,
+    h: usize,
+    y: Vec<u8>,
+    ys: usize,
+    uv: Vec<u8>,
+    uvs: usize,
+    ten_bit: bool,
+    back: bool,
+}
+
+impl LensFrame {
+    fn rgb(&self, x: usize, y: usize) -> [u8; 3] {
+        let (yy, cb, cr) = if self.ten_bit {
+            let r = |b: &[u8], i: usize| (u16::from_le_bytes([b[i], b[i + 1]]) >> 8) as f32; // top 8 of 10 bits
+            let (ui, ci) = ((y / 2) * self.uvs + (x / 2) * 4, y * self.ys + x * 2);
+            (r(&self.y, ci), r(&self.uv, ui), r(&self.uv, ui + 2))
+        } else {
+            let ui = (y / 2) * self.uvs + (x / 2) * 2;
+            (self.y[y * self.ys + x] as f32, self.uv[ui] as f32, self.uv[ui + 1] as f32)
+        };
+        let (yy, cb, cr) = ((yy - 16.0) * 1.164, cb - 128.0, cr - 128.0);
+        [
+            (yy + 1.793 * cr).clamp(0.0, 255.0) as u8,
+            (yy - 0.213 * cb - 0.533 * cr).clamp(0.0, 255.0) as u8,
+            (yy + 2.112 * cb).clamp(0.0, 255.0) as u8,
+        ]
+    }
+
+    /// A view rendered from this one lens; directions the lens doesn't see come out black.
+    fn render(&self, v: &View) -> Vec<u8> {
+        let edge = EDGE_DEG.to_radians();
+        let c = if self.back { INSV_BACK } else { INSV_FRONT };
+        let mut out = vec![0u8; v.size * v.size * 3];
+        for j in 0..v.size {
+            for i in 0..v.size {
+                let d = v.dir(i as f64 + 0.5, j as f64 + 0.5);
+                let (lx, ly, lz) = if self.back { (-d[0], d[1], -d[2]) } else { (d[0], d[1], d[2]) };
+                let t = lz.clamp(-1.0, 1.0).acos() / edge;
+                if t > 1.0 {
+                    continue;
+                }
+                let ph = ly.atan2(lx);
+                let u = (c[0] + ph.cos() * c[2] * t) * self.w as f64;
+                let vv = (c[1] - ph.sin() * c[3] * t) * self.h as f64;
+                if u < 0.0 || vv < 0.0 || u >= self.w as f64 || vv >= self.h as f64 {
+                    continue;
+                }
+                let p = (j * v.size + i) * 3;
+                out[p..p + 3].copy_from_slice(&self.rgb(u as usize, vv as usize));
+            }
+        }
+        out
+    }
+}
+
+/// For each person track, look again at its best head views in the full-quality .insv (about 4x the
+/// LRV's detail in each direction). Only sightings within half a second of a keyframe are used, so
+/// each check decodes one frame of one lens right after a seek.
+fn full_quality_faces(insv: &Path, tracks: &mut [Track], faces: &mut Faces, known: &[(String, Vec<f32>)],
+                      progress: &dyn Fn(f64, String), cancel: &AtomicBool) -> Result<usize, String> {
+    let mut input = ff::format::input(&insv).map_err(|e| format!("{}: {e}", insv.display()))?;
+    let lens_streams: Vec<(usize, f64)> = input.streams().filter(|s| s.parameters().medium() == ff::media::Type::Video)
+        .take(2).map(|s| (s.index(), f64::from(s.time_base()))).collect();
+    if lens_streams.len() < 2 {
+        return Ok(0);
+    }
+    // keyframe spacing: from the first few keyframes of the front lens
+    let mut keys = Vec::new();
+    let mut pkt = ff::Packet::empty();
+    while keys.len() < 3 {
+        match pkt.read(&mut input) {
+            Ok(()) if pkt.stream() == lens_streams[0].0 && pkt.is_key() => keys.push(pkt.pts().unwrap_or(0) as f64 * lens_streams[0].1),
+            Ok(()) => {}
+            Err(_) => break,
+        }
+    }
+    if keys.len() < 3 {
+        return Ok(0);
+    }
+    let gop = keys[2] - keys[1];
+    let mut decs = Vec::new();
+    for &(si, _) in &lens_streams {
+        let st = input.stream(si).unwrap();
+        let mut ctx = ff::codec::context::Context::from_parameters(st.parameters()).map_err(|e| e.to_string())?;
+        unsafe { (*ctx.as_mut_ptr()).pkt_timebase = st.time_base().into() };
+        let codec = ff::decoder::find_by_name("hevc_cuvid").ok_or("no NVIDIA decoder")?;
+        decs.push(ctx.decoder().open_as(codec).and_then(|o| o.video()).map_err(|e| e.to_string())?);
+    }
+    // which sightings to check: per track, those near a keyframe, LRV-face first, then the biggest
+    let mut jobs: Vec<(f64, usize, Head)> = Vec::new();
+    for (ti, tr) in tracks.iter().enumerate().filter(|(_, t)| t.kind == "person" && t.pts.len() >= 2) {
+        let mut cands: Vec<(f64, Head)> = tr.heads.iter().filter_map(|h| {
+            let k = (h.t / gop).round() * gop;
+            ((h.t - k).abs() <= 0.45).then_some((k, *h))
+        }).collect();
+        cands.sort_by(|a, b| (b.1.face_in_lrv, b.1.size).partial_cmp(&(a.1.face_in_lrv, a.1.size)).unwrap());
+        cands.dedup_by(|a, b| a.0 == b.0);
+        jobs.extend(cands.into_iter().take(FULL_CHECKS_PER_TRACK).map(|(k, h)| (k, ti, h)));
+    }
+    jobs.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
+    let debug = std::env::var_os("REFRAMER_DEBUG_FULLFACES").map(PathBuf::from);
+    let t0 = std::time::Instant::now();
+    let mut found = 0;
+    let mut f = ff::frame::Video::empty();
+    for (n, (k, ti, h)) in jobs.iter().enumerate() {
+        if cancel.load(Ordering::Relaxed) {
+            return Err("cancelled".into());
+        }
+        if n % 5 == 0 {
+            progress(0.96, format!("Checking faces in full quality: {} of {}", n + 1, jobs.len()));
+        }
+        // the lens that sees the head
+        let hd = View::new(h.lon, h.lat, 1.0, 1).dir(0.5, 0.5);
+        let li = if hd[2] >= 0.0 { 0 } else { 1 };
+        let (si, tb) = lens_streams[li];
+        let ts = (k * f64::from(ff::ffi::AV_TIME_BASE)) as i64;
+        input.seek(ts, ..ts + 1000).map_err(|e| e.to_string())?;
+        decs[li].flush();
+        let mut frame: Option<LensFrame> = None;
+        let mut sent = 0;
+        'dec: while sent < 48 {
+            match pkt.read(&mut input) {
+                Ok(()) if pkt.stream() == si => {
+                    let _ = decs[li].send_packet(&pkt);
+                    sent += 1;
+                }
+                Ok(()) => continue,
+                Err(_) => {
+                    let _ = decs[li].send_eof();
+                    sent = 48;
+                }
+            }
+            while decs[li].receive_frame(&mut f).is_ok() {
+                let ft = f.timestamp().or(f.pts()).unwrap_or(0) as f64 * tb;
+                if (ft - k).abs() < 0.05 {
+                    let ten_bit = matches!(f.format(), ff::format::Pixel::P010LE | ff::format::Pixel::P016LE);
+                    let (w, hh) = (f.width() as usize, f.height() as usize);
+                    frame = Some(LensFrame {
+                        w, h: hh, y: f.data(0)[..f.stride(0) * hh].to_vec(), ys: f.stride(0),
+                        uv: f.data(1)[..f.stride(1) * hh / 2].to_vec(), uvs: f.stride(1), ten_bit, back: li == 1,
+                    });
+                    break 'dec;
+                }
+                if ft > k + 0.2 {
+                    break 'dec;
+                }
+            }
+        }
+        let Some(lf) = frame else { continue };
+        // coarse: find the face in the head view; fine: a tight view of just that face
+        let coarse = View::new(h.lon, h.lat, h.fov, 640);
+        let rgb = lf.render(&coarse);
+        let Some(fc) = faces.detect(&rgb)?.into_iter().max_by(|a, b| a.area.partial_cmp(&b.area).unwrap()) else { continue };
+        let cx = fc.kps.iter().map(|p| p.0 as f64).sum::<f64>() / 5.0;
+        let cy = fc.kps.iter().map(|p| p.1 as f64).sum::<f64>() / 5.0;
+        let (fl, fa) = lonlat(coarse.dir(cx, cy));
+        let face_deg = (fc.area as f64).sqrt() / 640.0 * h.fov;
+        let fine_fov = (face_deg * 2.4).clamp(3.0, h.fov);
+        // People leaning over the low camera look down into it, so their faces can come out tilted or
+        // upside down. SFace wants upright faces: roll the view so the mouth is straight below the eyes.
+        let tilt = |f: &Face| {
+            let (ex, ey) = ((f.kps[0].0 + f.kps[1].0) / 2.0, (f.kps[0].1 + f.kps[1].1) / 2.0);
+            let (mx, my) = ((f.kps[3].0 + f.kps[4].0) / 2.0, (f.kps[3].1 + f.kps[4].1) / 2.0);
+            ((mx - ex) as f64).atan2((my - ey) as f64).to_degrees() // 0 when upright
+        };
+        let a = tilt(&fc);
+        let mut best_view: Option<(Vec<u8>, Face)> = None;
+        for roll in [a, -a] {
+            let v = View::rolled(fl, fa, roll, fine_fov, 640);
+            let img = lf.render(&v);
+            if let Some(f2) = faces.detect(&img)?.into_iter().max_by(|x, y| x.area.partial_cmp(&y.area).unwrap()) {
+                let upright = tilt(&f2).abs() < 25.0;
+                if upright || best_view.is_none() {
+                    best_view = Some((img, f2));
+                }
+                if upright {
+                    break;
+                }
+            }
+            if a.abs() < 2.0 {
+                break;
+            }
+        }
+        let Some((rgb2, fc2)) = best_view else { continue };
+        let sig = faces.embed(&rgb2, 640, 640, &fc2.kps)?;
+        let mut per: Vec<(String, f32)> = Vec::new();
+        for (name, kv) in known {
+            let sc = kv.iter().zip(&sig).map(|(a, b)| a * b).sum::<f32>();
+            match per.iter_mut().find(|p| &p.0 == name) {
+                Some(p) => p.1 = p.1.max(sc),
+                None => per.push((name.clone(), sc)),
+            }
+        }
+        // Confident only when the best match clears the threshold AND beats the next person by a
+        // margin: checked on footage, close calls (0.37 vs 0.33) were the wrong person.
+        let mut ranked = per.clone();
+        ranked.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
+        let runner_up = ranked.get(1).map(|r| r.1).unwrap_or(-1.0);
+        let name = match ranked.first() {
+            Some((nm, sc)) if *sc >= SAME_FACE && *sc - runner_up >= CLEAR_MARGIN => nm.clone(),
+            _ => String::new(),
+        };
+        *tracks[*ti].full.entry(name.clone()).or_default() += 1;
+        found += 1;
+        if let Some(dir) = &debug {
+            let scores = per.iter().map(|(nm, s)| format!("{nm}{:+.2}", s)).collect::<Vec<_>>().join("_");
+            let label = if name.is_empty() { "unknown" } else { name.as_str() };
+            let _ = image::RgbImage::from_raw(640, 640, rgb2).map(|im| {
+                im.save(dir.join(format!("t{:06.1}_track{ti:03}_{label}_{scores}.jpg", k)))
+            });
+        }
+    }
+    eprintln!("  full quality: {} checks, {} faces, {:.0} s", jobs.len(), found, t0.elapsed().as_secs_f64());
+    Ok(found)
 }
 
 /// `reframer FILE --people`: run the pass from the command line.
@@ -825,9 +1160,9 @@ pub fn print_scan(path: &str) {
     match scan(&lrv, &|_, m| eprintln!("  {m}"), &cancel) {
         Ok(ev) => {
             for e in ev {
-                println!("  {:>8} - {:<8} {:<7} {:<12} n={:<3} faces={:<3} at ({:+4.0},{:+3.0}) score {:.2}{}",
+                println!("  {:>8} - {:<8} {:<7} {:<12} n={:<3} faces={:<3} full={:<2} at ({:+4.0},{:+3.0}) score {:.2}{}",
                          crate::fmt_time(e.start), crate::fmt_time(e.end), e.kind, e.label, e.detections, e.faces_seen,
-                         e.lon, e.lat, e.score, if e.known { "  [known]" } else { "" });
+                         e.faces_full, e.lon, e.lat, e.score, if e.known { "  [known]" } else { "" });
             }
         }
         Err(e) => println!("people pass failed: {e}"),
