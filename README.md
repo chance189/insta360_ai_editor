@@ -54,8 +54,9 @@ Results are cached next to the recording in `analysis/`, so reopening a recordin
 ### Hiding the regulars (face recognition)
 
 Put a few clear, front-facing photos of each regular in `people/<name>/`, for example
-`people/Chance/1.jpg` and `people/Dad/1.jpg` (JPEG or PNG; 3-5 photos each, different lighting
-helps). The folder name is the label. Then run Find people & animals again; it notices new or
+`people/Chance/1.jpg` and `people/Dad/1.jpg` (JPEG, PNG or iPhone HEIC; 3-5 photos each,
+different lighting helps). HEIC photos are decoded with the bundled FFmpeg into `people/.cache/`;
+the originals are never changed. The folder name is the label. Then run Find people & animals again; it notices new or
 changed photos by itself.
 
 The photos and the face signatures made from them (`people/.faces.json`) stay on this computer:

@@ -105,7 +105,7 @@ fn people_photos() -> Vec<(String, Vec<PathBuf>)> {
             .unwrap_or_default();
         files.retain(|p| {
             let e = p.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
-            matches!(e.as_str(), "jpg" | "jpeg" | "png")
+            matches!(e.as_str(), "jpg" | "jpeg" | "png" | "heic" | "heif")
         });
         files.sort();
         if !files.is_empty() {
@@ -452,10 +452,12 @@ fn enrolled(faces: &mut Faces, progress: &dyn Fn(f64, String)) -> Result<Vec<(St
         }
     }
     let mut out = Vec::new();
+    let mut summary = Vec::new();
     for (name, files) in photos {
-        for f in files {
+        let mut usable = 0;
+        for f in &files {
             progress(0.0, format!("Learning {name}'s face from {}...", f.file_name().unwrap().to_string_lossy()));
-            let Ok(img) = image::open(&f) else { continue };
+            let Some(img) = open_photo(f, &dir) else { continue };
             let img = img.to_rgb8();
             // letterbox into 640x640
             let scale = 640.0 / img.width().max(img.height()) as f32;
@@ -471,11 +473,46 @@ fn enrolled(faces: &mut Faces, progress: &dyn Fn(f64, String)) -> Result<Vec<(St
             let found = faces.detect(&canvas)?;
             if let Some(best) = found.iter().max_by(|a, b| a.area.partial_cmp(&b.area).unwrap()) {
                 out.push((name.clone(), faces.embed(&canvas, 640, 640, &best.kps)?));
+                usable += 1;
             }
         }
+        summary.push(format!("{name}: {usable} of {} photos usable", files.len()));
     }
+    progress(0.0, summary.join("; "));
+    eprintln!("  enrolled: {}", summary.join("; "));
     let _ = std::fs::write(&cache, serde_json::to_string(&(fp, &out)).unwrap_or_default());
     Ok(out)
+}
+
+/// A photo as an image. JPEG and PNG directly; HEIC/HEIF (iPhone photos: a grid of HEVC tiles)
+/// through the bundled FFmpeg, which reassembles the tiles and applies the rotation. The decoded
+/// copy goes to people/.cache/ and is reused until the photo changes; the original is never touched.
+fn open_photo(f: &Path, people: &Path) -> Option<image::DynamicImage> {
+    let ext = f.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+    if ext != "heic" && ext != "heif" {
+        return image::open(f).ok();
+    }
+    let m = std::fs::metadata(f).ok()?;
+    let stamp = format!("{}_{}", m.len(), m.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_secs());
+    let parent = f.parent()?.file_name()?.to_string_lossy().to_string();
+    let out = people.join(".cache").join(parent).join(format!("{}_{stamp}.png", f.file_stem()?.to_string_lossy()));
+    if !out.exists() {
+        std::fs::create_dir_all(out.parent()?).ok()?;
+        let ffmpeg = tools_dir()?.join("ffmpeg-shared").join("bin").join("ffmpeg.exe");
+        let mut cmd = std::process::Command::new(ffmpeg);
+        cmd.args(["-v", "error", "-y", "-i"]).arg(f).args(["-frames:v", "1"]).arg(&out);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x0800_0000); // no console window
+        }
+        let ok = cmd.status().map(|s| s.success()).unwrap_or(false);
+        if !ok {
+            eprintln!("  could not decode {}", f.display());
+            return None;
+        }
+    }
+    image::open(&out).ok()
 }
 
 // ------------------------------------------------------------------ tracking
@@ -737,6 +774,20 @@ pub fn scan(lrv: &Path, progress: &dyn Fn(f64, String), cancel: &AtomicBool) -> 
                         let sig = faces.embed(&face_rgb, 640, 640, &fc.kps)?;
                         let best = known.iter().map(|(n, k)| (n, k.iter().zip(&sig).map(|(a, b)| a * b).sum::<f32>()))
                             .max_by(|a, b| a.1.partial_cmp(&b.1).unwrap());
+                        if std::env::var_os("REFRAMER_DEBUG_FACE_SCORES").is_some() {
+                            let mut per: Vec<(String, f32)> = Vec::new();
+                            for (n, k) in &known {
+                                let sc = k.iter().zip(&sig).map(|(a, b)| a * b).sum::<f32>();
+                                match per.iter_mut().find(|p| &p.0 == n) {
+                                    Some(p) => p.1 = p.1.max(sc),
+                                    None => per.push((n.clone(), sc)),
+                                }
+                            }
+                            let eye = ((fc.kps[0].0 - fc.kps[1].0).powi(2) + (fc.kps[0].1 - fc.kps[1].1).powi(2)).sqrt();
+                            let src_eye = eye * (hv.fov / 640.0) as f32 * 5.0; // ~ LRV pixels (about 5 px per degree)
+                            eprintln!("facescore t={t:7.1} at ({hl:+4.0},{ha:+3.0}) eyes={eye:4.0}px (~{src_eye:3.0} LRV px) det={:.2} {}",
+                                      fc.score, per.iter().map(|(n, s)| format!("{n}={s:+.3}")).collect::<Vec<_>>().join(" "));
+                        }
                         ob.name = Some(match best {
                             Some((n, s)) if s >= SAME_FACE => n.clone(),
                             _ => String::new(),
